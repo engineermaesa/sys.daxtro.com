@@ -626,6 +626,30 @@ class DocumentWorkflowV3Test extends TestCase
         $this->assertSame(1, DB::table('ticket_logs')->where('step', 'documentation_published')->count());
     }
 
+    public function test_head_can_review_and_sign_both_documents_only_as_the_assigned_supervisor(): void
+    {
+        $this->prepare();
+        $this->submitForm()->assertOk();
+        $this->login(4);
+
+        $this->getJson($this->url.'/documents')->assertOk()
+            ->assertJsonPath('data.documents.service_form.can.review_supervisor', false)
+            ->assertJsonPath('data.documents.agreement.can.review_supervisor', false);
+        $this->signature('service_form', 'supervisor')->assertForbidden();
+        $this->signature('agreement', 'supervisor')->assertForbidden();
+
+        Ticket::firstOrFail()->update(['supervisor_id' => 4]);
+
+        $this->getJson($this->url.'/documents')->assertOk()
+            ->assertJsonPath('data.documents.service_form.can.review_supervisor', true)
+            ->assertJsonPath('data.documents.service_form.can.sign_supervisor', true)
+            ->assertJsonPath('data.documents.agreement.can.review_supervisor', true)
+            ->assertJsonPath('data.documents.agreement.can.sign_supervisor', true);
+        $this->signature('service_form', 'supervisor')->assertCreated();
+        $this->signature('agreement', 'supervisor')->assertCreated()
+            ->assertJsonPath('data.status', 'documentation_published');
+    }
+
     public function test_tc007_complete_agreement_can_be_signed_while_the_form_is_still_incomplete(): void
     {
         $this->prepare();

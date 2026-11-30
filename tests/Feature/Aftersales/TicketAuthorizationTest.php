@@ -16,13 +16,13 @@ class TicketAuthorizationTest extends TestCase
     public static function ticketPages(): array
     {
         return [
-            'All Tickets' => ['/aftersales/tickets', 'aftersales.tickets.view-all', 'All Ticket'],
-            'Ready to Close' => ['/aftersales/ready-to-close', 'aftersales.tickets.close', 'Ready to Close'],
+            'All Tickets' => ['/aftersales/tickets', 'aftersales.tickets.view-all', 'All Ticket', 'aftersales.pages.tickets.index'],
+            'Ready to Close' => ['/aftersales/ready-to-close', 'aftersales.tickets.close', 'Ready to Close', 'aftersales.pages.ready-to-close'],
         ];
     }
 
     #[DataProvider('ticketPages')]
-    public function test_ticket_page_renders_when_public_assets_are_missing(string $path, string $permission, string $heading): void
+    public function test_ticket_page_renders_when_public_assets_are_missing(string $path, string $permission, string $heading, string $menuRoute): void
     {
         $user = $this->userWithPermissions(56, [$permission]);
         $user->setRelation('role', null);
@@ -38,7 +38,8 @@ class TicketAuthorizationTest extends TestCase
         $this->app->usePublicPath(base_path('tests'));
         $this->actingAs($user)->get($path)
             ->assertOk()
-            ->assertSee($heading);
+            ->assertSee($heading)
+            ->assertSee('href="'.route($menuRoute).'"', false);
     }
 
     public function test_ticket_deep_link_uses_existing_ticket_page_and_passes_initial_ticket_id(): void
