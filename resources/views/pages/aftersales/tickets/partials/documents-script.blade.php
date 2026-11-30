@@ -1302,11 +1302,17 @@
         // number: ketik bebas + daftar saran (datalist) bila ada
         const hasList = f.unit === 'V';
         const filled = f.value !== null && f.value !== undefined && f.value !== '';
-        const photo = f.photo;
-        const photoBlock = photo
-            ? '<a href="' + esc(photo.url) + '" target="_blank"><img src="' + esc(photo.thumbnail_url || photo.url) + '" alt="Proof photo" style="margin-top: 10px; width: 100%; max-height: 120px; object-fit: cover; border-radius: 6px;"></a>'
-            : '';
-        return '<div class="sf-field rounded-lg border border-[#D9D9D9] bg-white" data-key="' + esc(f.key) + '" data-photo="' + (photo ? 1 : 0) + '" data-saved="' + esc(filled ? f.value : '') + '" style="padding: 14px;">'
+        const photos = f.photos || (f.photo ? [f.photo] : []);
+        const photoBlock = photos.map(function (photo) {
+            return '<a href="' + esc(photo.url) + '" target="_blank" rel="noopener"><img src="' + esc(photo.thumbnail_url || photo.url) + '" alt="Proof photo" style="width: 100%; max-height: 120px; object-fit: cover; border-radius: 6px;"></a>';
+        }).join('');
+        const photoActions = ro || photos.length >= 5 ? '' : [
+            ['camera', 'bi-camera', 'Take photo'],
+            ['gallery', 'bi-images', 'Upload from gallery'],
+        ].map(function ([source, icon, text]) {
+            return '<button type="button" class="sf-photo rounded-md border border-dashed border-[#9CA3AF] bg-white cursor-pointer text-xs px-3 py-2" data-item="' + item.number + '" data-key="' + esc(f.key) + '" data-source="' + source + '"><i class="bi ' + icon + '" aria-hidden="true"></i> ' + text + '</button>';
+        }).join('');
+        return '<div class="sf-field rounded-lg border border-[#D9D9D9] bg-white" data-key="' + esc(f.key) + '" data-photo="' + photos.length + '" data-saved="' + esc(filled ? f.value : '') + '" style="padding: 14px;">'
             + '<p class="font-semibold" style="margin-bottom: 10px;">' + label + '</p>'
             + '<div class="sf-combo relative">'
             + '<input type="text" inputmode="decimal" class="sf-input sf-number w-full rounded-md focus:outline-none" data-key="' + esc(f.key) + '" data-type="number"'
@@ -1316,8 +1322,8 @@
             + '</div>'
             + ((f.units || []).length > 1 ? '<select class="sf-unit-choice w-full border border-[#D9D9D9] rounded-md" data-key="' + esc(f.key) + '" style="padding:8px;margin-top:8px;" ' + dis + '>' + f.units.map(function (unit) { return '<option ' + (unit === f.unit ? 'selected' : '') + '>' + esc(unit) + '</option>'; }).join('') + '</select>' : '')
             + (f.min_value !== null || f.max_value !== null ? '<p class="text-xs text-[#757575]" style="margin-top:6px;">' + (f.min_value !== null ? 'Min: ' + esc(f.min_value) : '') + (f.max_value !== null ? ' Max: ' + esc(f.max_value) : '') + '</p>' : '')
-            + photoBlock
-            + (ro ? '' : '<button type="button" class="sf-photo flex items-center justify-center w-full rounded-md border border-dashed border-[#9CA3AF] bg-white cursor-pointer text-xs" data-item="' + item.number + '" data-key="' + esc(f.key) + '" style="margin-top: 10px; padding: 14px; gap: 6px;"><i class="bi bi-plus"></i> ' + (photo ? 'Retake photo' : 'Upload photo') + '</button>')
+            + (photoBlock ? '<div class="grid grid-cols-2 gap-2 mt-2">' + photoBlock + '</div>' : '')
+            + (photoActions ? '<div class="flex flex-wrap gap-2 mt-2">' + photoActions + '</div>' : '')
             + '<p class="sf-helper text-[11px]" style="margin-top: 8px;"></p></div>';
     }
 
@@ -1424,11 +1430,11 @@
 
     function refreshHelper($field) {
         const hasValue = String($field.find('.sf-number').val() || '').trim() !== '';
-        const hasPhoto = Number($field.attr('data-photo')) === 1;
+        const photoCount = Number($field.attr('data-photo'));
         const $h = $field.find('.sf-helper');
-        if (hasValue && hasPhoto) $h.text('Proof photo attached').css('color', '#115640');
+        if (hasValue && photoCount) $h.text(photoCount + '/5 photos attached' + (photoCount >= 5 ? ' · Limit reached' : '')).css('color', '#115640');
         else if (hasValue) $h.text('Photo required because the value is filled in').css('color', '#EC221F');
-        else $h.text('Phone camera only (scan QR), no file upload').css('color', '#757575');
+        else $h.text('Enter a value before adding photos.').css('color', '#757575');
     }
 
     // ---- form interactions ----
@@ -1705,7 +1711,7 @@
         $.when(run).always(function () { $b.data('busy', false).prop('disabled', false); });
     });
 
-    // ---- inspection photo capture (camera on mobile, QR on desktop) ----
+    // ---- inspection photos ----
     let pollTimer = null;
     function stopPoll() { if (pollTimer) { clearInterval(pollTimer); pollTimer = null; } }
 
@@ -1740,12 +1746,13 @@
         });
     }
 
-    function openCamera(itemNumber, key) {
-        
+    function openInspectionPhoto(itemNumber, key, source) {
+        const gallery = source === 'gallery';
+        const ticketId = currentId();
         const input = document.createElement('input');
         input.type = 'file';
         input.accept = 'image/*';
-        input.setAttribute('capture', 'environment');
+        if (!gallery) input.setAttribute('capture', 'environment');
         input.style.display = 'none';
         document.body.appendChild(input);
         input.addEventListener('cancel', function () { input.remove(); });
@@ -1754,24 +1761,24 @@
             input.remove();
             if (!file) return;
             let blob;
-            try { blob = await cameraPhoto(file); }
+            try { blob = gallery ? file : await cameraPhoto(file); }
             catch (error) {
                 return Swal.fire({ title: 'Photo unavailable', text: error.message, icon: 'error', confirmButtonColor: '#115640' });
             }
             const preview = URL.createObjectURL(blob);
-            const ticketId = currentId();
             const result = await Swal.fire({
-                title: hasPhoto(itemNumber, key) ? 'Replace photo evidence' : 'Photo evidence',
-                html: '<img src="' + esc(preview) + '" alt="Photo preview" style="width:100%;max-height:50vh;object-fit:contain;border-radius:10px;">',
+                title: 'Add photo evidence',
+                html: (gallery ? '<p>' + esc(file.name) + '</p>' : '')
+                    + '<img src="' + esc(preview) + '" alt="Photo preview" style="width:100%;max-height:50vh;object-fit:contain;border-radius:10px;">',
                 confirmButtonText: 'Send to form',
                 confirmButtonColor: '#115640',
                 showDenyButton: true,
-                denyButtonText: 'Retake',
+                denyButtonText: gallery ? 'Choose another photo' : 'Retake',
                 showCancelButton: true,
                 cancelButtonText: 'Cancel',
-                footer: '<button type="button" id="sfUseAnotherPhone" style="color:#115640;text-decoration:underline;">Use another phone (QR)</button>',
+                footer: gallery ? '' : '<button type="button" id="sfUseAnotherPhone" style="color:#115640;text-decoration:underline;">Use another phone (QR)</button>',
                 didOpen: function () {
-                    document.getElementById('sfUseAnotherPhone').addEventListener('click', function () {
+                    document.getElementById('sfUseAnotherPhone')?.addEventListener('click', function () {
                         if (Swal.isLoading()) return;
                         Swal.close();
                         saveItem(itemNumber).done(function () { openQr(itemNumber, key); })
@@ -1782,13 +1789,26 @@
                 allowOutsideClick: function () { return !Swal.isLoading(); },
                 allowEscapeKey: function () { return !Swal.isLoading(); },
                 preConfirm: async function () {
+                    if (currentId() !== ticketId) {
+                        Swal.showValidationMessage('Reopen the inspection field to attach this photo.');
+                        return false;
+                    }
                     try {
                         await saveItem(itemNumber);
-                        const res = await call('POST', '/tickets/' + ticketId + '/service-form/photo-links', { item_number: itemNumber, field_key: key });
+                        const formUrl = '/tickets/' + ticketId + '/service-form';
+                        let url = API + formUrl + '/inspection/photos';
                         const body = new FormData();
-                        body.append('photo', blob, 'evidence.jpg');
+                        if (gallery) {
+                            body.append('item_number', itemNumber);
+                            body.append('field_key', key);
+                            body.append('photo', file);
+                        } else {
+                            const res = await call('POST', formUrl + '/photo-links', { item_number: itemNumber, field_key: key });
+                            url = '/api/inspection-photo/' + encodeURIComponent(res.data.token);
+                            body.append('photo', blob, 'evidence.jpg');
+                        }
                         await $.ajax({
-                            url: '/api/inspection-photo/' + encodeURIComponent(res.data.token),
+                            url: url,
                             method: 'POST', data: body, processData: false, contentType: false,
                             headers: { Accept: 'application/json' },
                         });
@@ -1800,24 +1820,16 @@
                 },
             });
             URL.revokeObjectURL(preview);
-            if (result.isDenied) openCamera(itemNumber, key);
+            if (result.isDenied) openInspectionPhoto(itemNumber, key, source);
             if (result.isConfirmed) { loadForm(); toast('Photo sent to the form'); }
         }, { once: true });
         input.click();
-    }
-
-    function hasPhoto(itemNumber, key) {
-        const x = itemsFlat().find(function (y) { return y.item.number === itemNumber; });
-        if (!x) return false;
-        const f = (x.item.fields || []).find(function (z) { return z.key === key; });
-        return !!(f && f.photo);
     }
 
     function openQr(itemNumber, key) {
         call('POST', '/tickets/' + currentId() + '/service-form/photo-links', { item_number: itemNumber, field_key: key })
             .done(function (res) {
                 const url = (res.data || {}).url;
-                const wasPhoto = hasPhoto(itemNumber, key);
                 const onOpen = function () {
                     const box = document.getElementById('qrBox');
                     if (box && typeof QRCode !== 'undefined') {
@@ -1845,7 +1857,7 @@
                     }, 3000);
                 };
                 Swal.fire({
-                    title: wasPhoto ? 'Retake photo with phone' : 'Take photo with phone',
+                    title: 'Add photo with phone',
                     html: '<div id="qrBox" style="display:flex;justify-content:center;margin:8px 0;"></div>'
                         + '<p style="font-size:12px;color:#757575;word-break:break-all;">' + esc(url) + '</p>'
                         + '<p style="font-size:12px;">Scan the QR code with your phone camera. This link is valid for 15 minutes. Waiting for the photo...</p>',
@@ -1859,7 +1871,7 @@
                     onClose: stopPoll,
                 }).then(function (result) {
                     stopPoll();
-                    if (result.isDenied) openCamera(itemNumber, key);
+                    if (result.isDenied) openInspectionPhoto(itemNumber, key, 'camera');
                     else loadForm();
                 });
             })
@@ -1876,8 +1888,9 @@
             return Swal.fire({ title: 'Enter the value first', text: 'A photo can only be attached to a saved value.', icon: 'info', confirmButtonColor: '#115640' });
         }
 
-        if (formReadOnly()) return;
-        if (prefersCamera()) return openCamera(itemNumber, key);
+        if (formReadOnly() || Number($field.attr('data-photo')) >= 5) return;
+        const source = $(this).data('source');
+        if (source === 'gallery' || prefersCamera()) return openInspectionPhoto(itemNumber, key, source);
 
         // simpan poin ini dulu agar nilai tersimpan, baru minta link foto
         saveItem(itemNumber)

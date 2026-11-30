@@ -28,7 +28,7 @@
 <body>
     <div class="wrap">
         <h1>Photo Evidence</h1>
-        <p class="muted">Take a photo with your phone camera. Gallery upload is not allowed.</p>
+        <p class="muted">Take a photo or choose one from your gallery.</p>
 
         <div id="error" class="msg err hidden"></div>
 
@@ -39,14 +39,16 @@
             <div id="cItem" class="value"></div>
             <div class="label" id="cFieldLabel"></div>
             <div id="cValue" class="big"></div>
-            <p id="cHasPhoto" class="muted hidden">A photo already exists. Taking a new photo replaces it.</p>
+            <p id="cPhotoCount" class="muted"></p>
         </div>
 
         <div id="capture" class="card hidden">
-            <input type="file" id="photoInput" accept="image/*" capture="environment" class="hidden">
+            <input type="file" id="cameraInput" accept="image/*" capture="environment" class="hidden">
+            <input type="file" id="galleryInput" accept="image/*" class="hidden">
             <button type="button" id="btnTake" class="primary">Take photo</button>
+            <button type="button" id="btnGallery">Upload from gallery</button>
             <img id="preview" class="preview hidden" alt="Preview">
-            <button type="button" id="btnRetake" class="hidden">Retake</button>
+            <p id="fileName" class="muted hidden"></p>
             <button type="button" id="btnSend" class="primary hidden">Send to form</button>
         </div>
 
@@ -60,6 +62,8 @@
             var token = document.getElementById('bootData').dataset.token;
             var api = '/api/inspection-photo/' + encodeURIComponent(token);
             var blob = null;
+            var source = null;
+            var previewUrl = null;
 
             function $(id) { return document.getElementById(id); }
             function show(id, on) { $(id).classList.toggle('hidden', !on); }
@@ -80,9 +84,10 @@
                     $('cItem').textContent = d.item ? d.item.number + '. ' + d.item.name : '-';
                     $('cFieldLabel').textContent = d.field ? d.field.label : 'Value';
                     $('cValue').textContent = (d.value !== null && d.value !== undefined ? d.value : '-') + (d.field && d.field.unit ? ' ' + d.field.unit : '');
-                    show('cHasPhoto', !!d.has_photo);
+                    var count = d.photo_count || 0;
+                    $('cPhotoCount').textContent = count + '/5 photos attached' + (count >= 5 ? ' · Limit reached' : '');
                     show('context', true);
-                    show('capture', true);
+                    show('capture', count < 5);
                 })
                 .catch(function () { fail('Network error. Please try again.'); });
 
@@ -90,58 +95,76 @@
             function compress(file) {
                 return new Promise(function (resolve) {
                     var img = new Image();
+                    var url = URL.createObjectURL(file);
                     img.onload = function () {
-                        var scale = Math.min(1, 1600 / Math.max(img.width, img.height));
-                        var c = document.createElement('canvas');
-                        c.width = Math.round(img.width * scale);
-                        c.height = Math.round(img.height * scale);
-                        c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
-                        c.toBlob(function (b) { resolve(b || file); }, 'image/jpeg', 0.8);
+                        URL.revokeObjectURL(url);
+                        try {
+                            var scale = Math.min(1, 1600 / Math.max(img.width, img.height));
+                            var c = document.createElement('canvas');
+                            c.width = Math.max(1, Math.round(img.width * scale));
+                            c.height = Math.max(1, Math.round(img.height * scale));
+                            c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
+                            c.toBlob(function (b) { resolve(b || file); }, 'image/jpeg', 0.8);
+                        } catch (error) { resolve(file); }
                     };
-                    img.onerror = function () { resolve(file); };
-                    img.src = URL.createObjectURL(file);
+                    img.onerror = function () { URL.revokeObjectURL(url); resolve(file); };
+                    img.src = url;
                 });
             }
 
-            $('btnTake').addEventListener('click', function () { $('photoInput').click(); });
-            $('btnRetake').addEventListener('click', function () { $('photoInput').click(); });
+            $('btnTake').addEventListener('click', function () { $('cameraInput').click(); });
+            $('btnGallery').addEventListener('click', function () { $('galleryInput').click(); });
 
-            $('photoInput').addEventListener('change', function () {
-                var file = this.files && this.files[0];
+            async function selectPhoto(input, photoSource) {
+                var file = input.files[0];
                 if (!file) return;
-                compress(file).then(function (b) {
-                    blob = b;
-                    $('preview').src = URL.createObjectURL(b);
-                    show('preview', true);
-                    show('btnRetake', true);
-                    show('btnSend', true);
-                    show('btnTake', false);
-                    show('error', false);
-                });
-            });
+                input.value = '';
+                setBusy(true);
+                blob = photoSource === 'gallery' ? file : await compress(file);
+                source = photoSource;
+                if (previewUrl) URL.revokeObjectURL(previewUrl);
+                previewUrl = URL.createObjectURL(blob);
+                $('preview').src = previewUrl;
+                $('fileName').textContent = file.name;
+                show('preview', true);
+                show('fileName', true);
+                show('btnSend', true);
+                show('error', false);
+                setBusy(false);
+            }
+
+            function setBusy(busy) {
+                ['btnTake', 'btnGallery', 'btnSend'].forEach(function (id) { $(id).disabled = busy; });
+            }
+
+            $('cameraInput').addEventListener('change', function () { selectPhoto(this, 'camera'); });
+            $('galleryInput').addEventListener('change', function () { selectPhoto(this, 'gallery'); });
 
             $('btnSend').addEventListener('click', function () {
                 if (!blob) return;
                 var btn = this;
-                btn.disabled = true;
+                setBusy(true);
                 btn.textContent = 'Sending...';
 
                 var fd = new FormData();
-                fd.append('photo', blob, 'photo.jpg');
+                fd.append('photo', blob, blob.name || 'photo.jpg');
+                fd.append('source', source);
 
                 fetch(api, { method: 'POST', body: fd, headers: { Accept: 'application/json' } })
                     .then(function (r) { return r.json().then(function (j) { return { status: r.status, body: j }; }); })
                     .then(function (res) {
-                        btn.disabled = false;
+                        setBusy(false);
                         btn.textContent = 'Send to form';
                         if (res.status === 410) return fail('This link has expired. Ask for a new QR code on the laptop.');
                         if (res.status >= 400) return fail((res.body && res.body.message) || 'Upload failed.');
+                        URL.revokeObjectURL(previewUrl);
                         show('capture', false);
+                        show('cPhotoCount', false);
                         show('error', false);
                         show('done', true);
                     })
                     .catch(function () {
-                        btn.disabled = false;
+                        setBusy(false);
                         btn.textContent = 'Send to form';
                         fail('Network error. Please try again.');
                     });
