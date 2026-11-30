@@ -4,6 +4,7 @@ namespace Tests\Feature\Aftersales;
 
 use App\Models\Aftersales\Ticket;
 use App\Models\User;
+use App\Models\UserRole;
 use App\Services\Aftersales\TicketDocuments;
 use Illuminate\Database\Eloquent\Relations\BelongsToMany;
 use Mockery;
@@ -15,31 +16,38 @@ class TicketAuthorizationTest extends TestCase
 {
     public static function ticketPages(): array
     {
+        $headPermissions = ['aftersales.tickets.view-all', 'aftersales.tickets.close', 'aftersales.documents.sign'];
+        $headMenus = ['aftersales.pages.tickets.index', 'aftersales.pages.ready-to-close'];
+
         return [
-            'All Tickets' => ['/aftersales/tickets', 'aftersales.tickets.view-all', 'All Ticket', 'aftersales.pages.tickets.index'],
-            'Ready to Close' => ['/aftersales/ready-to-close', 'aftersales.tickets.close', 'Ready to Close', 'aftersales.pages.ready-to-close'],
+            'View-all reader' => ['/aftersales/tickets', ['aftersales.tickets.view-all'], 'All Ticket', ['aftersales.pages.tickets.index']],
+            'Head All Ticket (TC-05)' => ['/aftersales/tickets', $headPermissions, 'All Ticket', $headMenus, 'head_after_sales'],
+            'Head Ready to Close (TC-05)' => ['/aftersales/ready-to-close', $headPermissions, 'Ready to Close', $headMenus, 'head_after_sales'],
         ];
     }
 
     #[DataProvider('ticketPages')]
-    public function test_ticket_page_renders_when_public_assets_are_missing(string $path, string $permission, string $heading, string $menuRoute): void
+    public function test_ticket_page_renders_when_public_assets_are_missing(string $path, array $grants, string $heading, array $menuRoutes, ?string $roleCode = null): void
     {
-        $user = $this->userWithPermissions(56, [$permission]);
-        $user->setRelation('role', null);
+        $user = $this->userWithPermissions(56, $grants);
+        $user->setRelation('role', $roleCode ? (new UserRole)->setRawAttributes(['code' => $roleCode]) : null);
         $permissions = Mockery::mock(BelongsToMany::class);
         $allowedPermission = Mockery::mock(BelongsToMany::class);
         $allowedPermission->shouldReceive('exists')->andReturnTrue();
-        $permissions->shouldReceive('where')->with('code', $permission)->andReturn($allowedPermission);
-        $permissions->shouldReceive('where')->with('code', Mockery::type('string'))->andReturnSelf();
+        $permissions->shouldReceive('where')->with('code', Mockery::type('string'))
+            ->andReturnUsing(fn ($column, $code) => in_array($code, $grants, true) ? $allowedPermission : $permissions);
         $permissions->shouldReceive('exists')->andReturnFalse();
         $user->shouldReceive('permissions')->andReturn($permissions);
 
         $this->withoutVite();
         $this->app->usePublicPath(base_path('tests'));
-        $this->actingAs($user)->get($path)
+        $page = $this->actingAs($user)->get($path)
             ->assertOk()
             ->assertSee($heading)
-            ->assertSee('href="'.route($menuRoute).'"', false);
+            ->assertDontSee('Add Ticket');
+        foreach ($menuRoutes as $menuRoute) {
+            $page->assertSee('href="'.route($menuRoute).'"', false);
+        }
     }
 
     public function test_ticket_deep_link_uses_existing_ticket_page_and_passes_initial_ticket_id(): void

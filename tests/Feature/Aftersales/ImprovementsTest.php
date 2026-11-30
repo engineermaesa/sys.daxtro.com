@@ -10,6 +10,7 @@ use App\Models\Aftersales\Ticket;
 use App\Models\Aftersales\TicketSatisfaction;
 use App\Models\Leads\Lead;
 use App\Models\User;
+use App\Models\UserRole;
 use App\Services\Aftersales\CustomerImports;
 use App\Services\Aftersales\CustomerMatching;
 use App\Services\Aftersales\DealConversion;
@@ -2108,11 +2109,45 @@ class ImprovementsTest extends TestCase
         }
         $this->actingAs($this->user());
         $this->getJson('/api/aftersales/tickets?search=SPV-')->assertOk()->assertJsonPath('total', 3);
+    }
+
+    public function test_tc05_head_can_list_all_ticket_steps_but_cannot_manage_tickets(): void
+    {
+        $this->ticketAuxiliaryTables(true);
+        Schema::table('tickets', fn (Blueprint $table) => $table->unsignedBigInteger('supervisor_id')->nullable());
+        $legacy = Ticket::where('ticket_code', 'legacy')->firstOrFail();
+        DB::table('tickets')->where('id', $legacy->id)->update(['created_at' => now()]);
+        DB::table('ticket_satisfactions')->where('ticket_id', $legacy->id)->update(['created_at' => now()]);
+        $incoming = Ticket::create(['ticket_code' => 'HEAD-INCOMING']);
+        $repair = Ticket::create(['ticket_code' => 'HEAD-REPAIR', 'supervisor_id' => 21]);
+        $repair->logs()->create(['step' => 'repair']);
+        $closed = Ticket::create(['ticket_code' => 'HEAD-CLOSED', 'supervisor_id' => 30]);
+        $closed->logs()->create(['step' => 'closed']);
+
+        $grants = ['aftersales.tickets.view-all', 'aftersales.tickets.close', 'aftersales.documents.sign'];
         $head = Mockery::mock(User::class)->makePartial();
         $head->setRawAttributes(['id' => 30]);
-        $head->shouldReceive('hasPermission')->andReturnUsing(fn ($code) => in_array($code, ['aftersales.tickets.view-all', 'aftersales.tickets.close'], true));
+        $head->setRelation('role', (new UserRole)->setRawAttributes(['code' => 'head_after_sales']));
+        $head->shouldReceive('hasPermission')->andReturnUsing(fn ($code) => in_array($code, $grants, true));
         $this->actingAs($head);
-        $this->getJson('/api/aftersales/tickets?search=SPV-')->assertOk()->assertJsonPath('total', 3);
+
+        $url = '/api/aftersales/tickets';
+        $tickets = $this->getJson($url)->assertOk()->assertJsonPath('total', 4)->json('data');
+        $this->assertEquals([
+            $legacy->id => 'published', $incoming->id => 'published', $repair->id => 'repair', $closed->id => 'closed',
+        ], array_column($tickets, 'progress', 'id'));
+        $this->getJson($url.'?steps[]=repair')->assertOk()->assertJsonPath('total', 1)
+            ->assertJsonPath('data.0.id', $repair->id);
+
+        $detail = $url.'/'.$repair->id;
+        $this->getJson($detail)->assertOk()
+            ->assertJsonPath('data.capabilities.can_edit', false)
+            ->assertJsonPath('data.capabilities.can_assign', false)
+            ->assertJsonPath('data.capabilities.can_unlock_service_form', false);
+        $this->postJson($url)->assertForbidden();
+        $this->putJson($detail)->assertForbidden();
+        $this->postJson($detail.'/assign')->assertForbidden();
+        $this->postJson($detail.'/documents/service_form/unlock')->assertForbidden();
     }
 
     public function test_ticket_detail_fetches_survey_answers_once_for_history(): void
