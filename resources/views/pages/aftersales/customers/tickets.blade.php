@@ -94,7 +94,7 @@
 @endsection
 
 @section('scripts')
-<script src="{{ asset('assets/js/aftersales/technician-cell.js') }}?v={{ filemtime(public_path('assets/js/aftersales/technician-cell.js')) }}"></script>
+<script src="{{ asset('assets/js/aftersales/technician-cell.js') }}?v={{ $assets_version }}"></script>
 <script>
     const customerId = Number('{{ $customer->id }}');
 

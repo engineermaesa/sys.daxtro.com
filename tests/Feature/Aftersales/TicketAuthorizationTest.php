@@ -7,6 +7,9 @@ use App\Models\User;
 use App\Models\UserRole;
 use App\Services\Aftersales\TicketDocuments;
 use Illuminate\Database\Eloquent\Relations\BelongsToMany;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Schema;
 use Mockery;
 use PHPUnit\Framework\Attributes\DataProvider;
 use Symfony\Component\HttpKernel\Exception\HttpException;
@@ -23,12 +26,23 @@ class TicketAuthorizationTest extends TestCase
             'View-all reader' => ['/aftersales/tickets', ['aftersales.tickets.view-all'], 'All Ticket', ['aftersales.pages.tickets.index']],
             'Head All Ticket (TC-05)' => ['/aftersales/tickets', $headPermissions, 'All Ticket', $headMenus, 'head_after_sales'],
             'Head Ready to Close (TC-05)' => ['/aftersales/ready-to-close', $headPermissions, 'Ready to Close', $headMenus, 'head_after_sales'],
+            'Customer tickets' => ['/aftersales/customers/75/tickets', ['aftersales.tickets.manage', 'masters.service-customers'], 'Test Customer — Tickets', ['aftersales.pages.customers.index'], null, 75],
         ];
     }
 
     #[DataProvider('ticketPages')]
-    public function test_ticket_page_renders_when_public_assets_are_missing(string $path, array $grants, string $heading, array $menuRoutes, ?string $roleCode = null): void
+    public function test_ticket_page_renders_when_public_assets_are_missing(string $path, array $grants, string $heading, array $menuRoutes, ?string $roleCode = null, ?int $customerId = null): void
     {
+        if ($customerId !== null) {
+            config(['database.default' => 'sqlite', 'database.connections.sqlite.database' => ':memory:']);
+            Schema::create('service_customers', function (Blueprint $table) {
+                $table->id();
+                $table->string('name');
+                $table->softDeletes();
+            });
+            DB::table('service_customers')->insert(['id' => $customerId, 'name' => 'Test Customer']);
+        }
+
         $user = $this->userWithPermissions(56, $grants);
         $user->setRelation('role', $roleCode ? (new UserRole)->setRawAttributes(['code' => $roleCode]) : null);
         $permissions = Mockery::mock(BelongsToMany::class);
