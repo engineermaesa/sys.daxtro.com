@@ -61,6 +61,9 @@ $migrationNames = [
     '2026_10_30_000510_pin_cycle_survey_template',
     '2026_10_30_000600_add_happy_call_cycle_tracking',
     '2026_11_01_000000_add_service_form_sync_version',
+    '2026_11_26_100000_create_ticket_technicians_table',
+    '2026_11_26_100100_grant_aftersales_assignment_permissions',
+    '2026_11_26_100200_add_recoming_signature_policy',
 ];
 $migrations = array_map(fn ($name) => require database_path('migrations/'.$name.'.php'), $migrationNames);
 $request = fn (int $user, string $method, string $uri, array $data = []) => compact('user', 'method', 'uri', 'data');
@@ -152,6 +155,7 @@ try {
         $suite->check($before === $fingerprint($columns, $ids), 'Upgrade changed legacy business fields');
         $suite->check(DB::table('ticket_cycles')->count() === 2, 'Active/soft-deleted legacy tickets were not backfilled');
         $suite->check(DB::table('tickets')->where('workflow_version', 'legacy')->count() === 2, 'Legacy workflow marker changed');
+        $suite->check(DB::table('ticket_technicians')->where('user_id', 2)->where('position', 0)->count() === 2, 'Legacy assignments were not backfilled');
         $suite->check(DB::table('ticket_diagnosis_entries')->whereNotNull('cycle_id')->count() === 3, 'Legacy diagnosis not scoped to its cycle');
         $suite->check(DB::table('ticket_service_forms')->value('sync_version') === 1, 'Existing form revision not initialized');
         $suite->check(DB::table('ticket_satisfactions')->whereNotNull('cycle_id')->count() === 1, 'Legacy survey cycle was not backfilled');
@@ -174,6 +178,21 @@ try {
         $api(2, 'POST', '/api/aftersales/tickets/1/service-form/submit', [], 409, 'legacy_document_workflow');
     });
 
+    $suite->scenario('Admin creates and edits a multi-technician ticket through the API', function () use ($suite, $api) {
+        $details = ['customer_id' => 1, 'customer_product_id' => 1, 'category' => 'mechanical', 'priority' => 'medium', 'description' => 'Multi-technician workflow', 'sla_value' => 7, 'sla_unit' => 'day'];
+        $data = $api(1, 'POST', '/api/aftersales/tickets', $details + ['technician_ids' => [2, 3, 5]], 201)['data']['data'];
+        $uri = '/api/aftersales/tickets/'.$data['id'];
+        $suite->check($data['supervisor_id'] === 4 && array_column($data['technicians'], 'id') === [2, 3, 5], 'Create did not store the ordered assignment and Head');
+        $api(3, 'GET', $uri.'/service-form');
+        $api(5, 'GET', $uri.'/agreement');
+        $data = $api(1, 'PUT', $uri, $details + ['technician_ids' => [2, 5], 'supervisor_id' => 6])['data']['data'];
+        $suite->check($data['supervisor_id'] === 6 && array_column($data['technicians'], 'id') === [2, 5], 'Edit did not replace the assignment and Supervisor');
+        $api(3, 'GET', $uri.'/service-form', [], 403);
+        $api(4, 'GET', $uri);
+        $suite->check(DB::table('ticket_service_forms')->where('ticket_id', $data['id'])->count() === 1, 'Assignment created duplicate Service Forms');
+        $suite->check(DB::table('ticket_agreements')->where('ticket_id', $data['id'])->count() === 1, 'Assignment created duplicate Agreements');
+    });
+
     $suite->scenario('Admin creates ticket, assigns Technician, and schedules physical visit through API', function () use ($suite, $api, &$ticketId, &$base, &$cycle1) {
         $body = $api(1, 'POST', '/api/aftersales/tickets', ['customer_id' => 1, 'customer_product_id' => 1, 'category' => 'mechanical', 'priority' => 'medium', 'description' => 'Integration lifecycle', 'sla_value' => 7, 'sla_unit' => 'day', 'supervisor_id' => 3], 201);
         $ticketId = $body['data']['data']['id'];
@@ -187,12 +206,12 @@ try {
     });
 
     $suite->scenario('API read and mutation authorization uses actual seeded permissions', function () use ($suite, $api, &$base, &$ticketId, $snapshot) {
-        foreach ([1, 2, 3, 4, 6, 7, 8] as $user) {
+        foreach ([1, 2, 3, 4, 7, 8] as $user) {
             foreach (['', '/service-form', '/agreement', '/documents'] as $suffix) {
                 $api($user, 'GET', $base.$suffix);
             }
         }
-        foreach ([5 => 403, 9 => 403, 0 => 401] as $user => $status) {
+        foreach ([5 => 403, 6 => 403, 9 => 403, 0 => 401] as $user => $status) {
             foreach (['', '/service-form', '/agreement', '/documents'] as $suffix) {
                 $api($user ?: null, 'GET', $base.$suffix, [], $status);
             }
@@ -205,7 +224,7 @@ try {
         foreach ([2, 3, 4, 5, 6, 8, 9] as $user) {
             $api($user, 'POST', $base.'/happy-call', [], 403);
             $api($user, 'POST', $base.'/recoming', [], 403);
-            $api($user, 'POST', $base.'/recoming/reschedule', [], 403);
+            $api($user, 'POST', $base.'/recoming/reschedule', [], $user === 2 ? 422 : 403);
         }
         foreach ([1, 2, 3, 5, 6, 7, 9] as $user) {
             $api($user, 'POST', $base.'/close', [], 403);
@@ -234,7 +253,35 @@ try {
         $api(2, 'POST', $base.'/service-form/submit', ['revision' => $old, 'service_type' => 'preventive'], 409, 'service_form_conflict');
         $link = $api(2, 'POST', $base.'/service-form/photo-links', ['item_number' => 1, 'field_key' => 'pressure'], 201);
         $uploadPath = '/api/inspection-photo/'.$link['data']['token'];
-        $suite->expect($suite->api(null, 'POST', $uploadPath, [], ['photo' => UploadedFile::fake()->image('inspection.jpg')]), 201);
+        $camera = $suite->expect($suite->api(null, 'POST', $uploadPath, [], ['photo' => UploadedFile::fake()->image('inspection.jpg')]), 201)['data'];
+        $suite->check($camera['captured_at'] !== null, 'A legacy QR camera upload lost its timestamp');
+        $photoUrl = $base.'/service-form/inspection/photos';
+        $target = ['item_number' => 1, 'field_key' => 'pressure'];
+        $gallery = $suite->expect($suite->api(2, 'POST', $photoUrl, $target + ['caption' => 'Gallery evidence'], [
+            'photo' => UploadedFile::fake()->image('gallery.png', 1800, 600),
+        ]), 201)['data'];
+        $suite->check($gallery['captured_at'] === null && $gallery['caption'] === 'Gallery evidence', 'Gallery capture metadata or caption is wrong');
+        $stored = \App\Models\Aftersales\TicketPhoto::findOrFail($gallery['id']);
+        $dimensions = getimagesizefromstring(\Illuminate\Support\Facades\Storage::disk('local')->get($stored->file_path));
+        $suite->check($dimensions[0] === 1600 && $dimensions['mime'] === 'image/jpeg', 'Gallery image was not resized to JPEG');
+        $suite->expect($suite->api(5, 'POST', $photoUrl, $target, ['photo' => UploadedFile::fake()->image('unassigned.jpg')]), 403);
+        $suite->expect($suite->api(2, 'POST', $photoUrl, $target, ['photo' => UploadedFile::fake()->create('invalid.txt', 1, 'text/plain')]), 422);
+        for ($i = 0; $i < 3; $i++) {
+            $suite->expect($suite->api(2, 'POST', $photoUrl, $target, ['photo' => UploadedFile::fake()->image('gallery-'.$i.'.jpg')]), 201);
+        }
+        $suite->expect($suite->api(2, 'POST', $photoUrl, $target, ['photo' => UploadedFile::fake()->image('sixth.jpg')]), 422);
+        $field = $snapshot()['groups'][0]['items'][0]['fields'][0];
+        $suite->check(count($field['photos']) === 5 && $field['photos'][0]['id'] === $camera['photo_id']
+            && $field['photo']['id'] === $field['photos'][4]['id'], 'Inspection photos or the legacy alias changed unexpectedly');
+        $qrStatus = $api(null, 'GET', $uploadPath)['data'];
+        $suite->check($qrStatus['photo_count'] === 5 && $qrStatus['latest_photo_id'] === $field['photo']['id'], 'QR polling reported stale photo state');
+        $beforeDelete = $snapshot()['revision'];
+        $api(2, 'DELETE', $photoUrl.'/'.$gallery['id'], [], 204);
+        $suite->check($snapshot()['revision'] !== $beforeDelete && ! \Illuminate\Support\Facades\Storage::disk('local')->exists($stored->file_path), 'Deleting gallery evidence did not update the revision or clear the file');
+        $qrGallery = $suite->expect($suite->api(null, 'POST', $uploadPath, ['source' => 'gallery'], [
+            'photo' => UploadedFile::fake()->image('from-qr-gallery.png'),
+        ]), 201)['data'];
+        $suite->check($qrGallery['captured_at'] === null, 'QR gallery upload invented a capture timestamp');
         foreach (['problem', 'root_cause', 'action'] as $field) {
             $suite->expect($suite->api(2, 'POST', $base.'/service-form/diagnosis/photos', ['field' => $field], ['photo' => UploadedFile::fake()->image($field.'.jpg')]), 201);
         }
@@ -325,16 +372,19 @@ try {
         }
         $suite->check($results[0]['body']['data']['id'] === $results[1]['body']['data']['id'], 'Happy Call retry returned different logs');
         $suite->check(DB::table('ticket_logs')->where('cycle_id', $cycle1)->where('step', 'happy_call_completed')->count() === 1, 'Happy Call duplicated');
-        foreach ([1, 3, 4, 6, 8] as $user) {
+        foreach ([1, 3, 4, 8] as $user) {
             $page = $api($user, 'GET', '/api/aftersales/tickets/ready-to-close?per_page=1');
             $suite->check($page['total'] === 1 && $page['data'][0]['id'] === $ticketId, 'Ready-to-close page incorrect');
             $suite->check($page['data'][0]['can_close'] === in_array($user, [4, 8], true), 'Ready-to-close capability is incorrect');
         }
+        $suite->check($api(6, 'GET', '/api/aftersales/tickets/ready-to-close')['total'] === 0, 'Ready to Close exposed another supervisor\'s ticket');
         foreach ([2, 5, 9] as $user) {
             $api($user, 'GET', '/api/aftersales/tickets/ready-to-close', [], 403);
         }
         $alias = $api(4, 'GET', '/api/aftersales/tickets?ready_to_close=1&per_page=1');
         $suite->check($alias['total'] === 1 && $alias['data'][0]['id'] === $ticketId, 'Ready-to-close alias differs from dedicated endpoint');
+        $all = $api(4, 'GET', '/api/aftersales/tickets?per_page=1');
+        $suite->check($all['data'][0]['id'] === $ticketId && $all['data'][0]['progress'] === 'happy_call_completed', 'All Ticket did not prioritize the Step before Close');
     });
 
     $suite->scenario('Recoming invalidates old Happy Call, preserves SPV signatures, and publishes phone cycle once', function () use ($suite, $api, &$base, &$ticketId, &$cycle1, &$cycle2, &$currentResponseId, $snapshot, $findings, $post) {
@@ -351,6 +401,7 @@ try {
         $cycle = Ticket::findOrFail($ticketId)->currentCycle;
         $cycle2 = $cycle->id;
         $suite->check($cycle->cycle_no === 2 && $cycle->sla_due_at->eq($schedule->copy()->addDays(2)), 'Recoming SLA/cycle incorrect');
+        $suite->check($snapshot()['can']['sign_technician'] === false, 'Phone Recoming offered a new technician signature');
         $beforeReschedule = $snapshot()['revision'];
         $schedule->addDay();
         $api(1, 'POST', $base.'/recoming/reschedule', ['planned_call_at' => $schedule->format('Y-m-d H:i:s')]);
@@ -371,6 +422,7 @@ try {
         $suite->check($statuses === [200, 409], 'Recoming submit race incorrect');
         $suite->check(DB::table('ticket_document_publications')->where('cycle_id', $cycle2)->count() === 1, 'Recoming publication duplicated');
         $suite->check(DB::table('satisfaction_links')->where('cycle_id', $cycle2)->count() === 0, 'Phone cycle issued site link');
+        $suite->check($signatureIds === Ticket::findOrFail($ticketId)->serviceForm->signatures()->pluck('id')->all(), 'Phone publication replaced signatures');
         $suite->check(DB::table('ticket_logs')->where('cycle_id', $cycle2)->where('step', 'repair')->count() === 1, 'Repair marker duplicated');
     });
 
@@ -452,6 +504,105 @@ try {
         $suite->check(DB::table('ticket_cycles')->where('ticket_id', $ticketId)->count() === 2, 'Protected rollback changed cycles');
         $suite->check(DB::table('ticket_document_publications')->where('ticket_id', $ticketId)->count() === 2, 'Protected rollback changed publications');
         $suite->check(TicketServiceForm::where('ticket_id', $ticketId)->value('sync_version') > 1, 'Protected rollback reset revision');
+    });
+
+    $suite->scenario('Site Recoming renews form signatures and concurrent Head retries issue one link', function () use ($suite, $api, $findings, $sign, $post) {
+        $ticketId = $api(1, 'POST', '/api/aftersales/tickets', [
+            'customer_id' => 1, 'customer_product_id' => 1, 'category' => 'mechanical', 'priority' => 'medium',
+            'description' => 'Site Recoming', 'sla_value' => 2, 'sla_unit' => 'day', 'technician_ids' => [2, 3],
+        ], 201)['data']['data']['id'];
+        $uri = '/api/aftersales/tickets/'.$ticketId;
+        $snapshot = fn () => $api(2, 'GET', $uri.'/service-form')['data'];
+        $submit = fn () => $api(2, 'POST', $uri.'/service-form/submit', ['revision' => $snapshot()['revision']])['data']['documentation_status'];
+        $api(2, 'PUT', $uri.'/service-form', [
+            'revision' => $snapshot()['revision'], 'service_type' => 'repair',
+            'inspections' => [['item_number' => 1, 'status' => 'na']],
+        ] + $findings('Initial visit'));
+        foreach (['problem', 'root_cause', 'action'] as $field) {
+            $suite->expect($suite->api(2, 'POST', $uri.'/service-form/diagnosis/photos', ['field' => $field], ['photo' => UploadedFile::fake()->image($field.'.jpg')]), 201);
+        }
+        $api(2, 'PUT', $uri.'/agreement', ['accepted_clauses' => ['A1'], 'customer_name' => 'Integration Customer']);
+        foreach (['service_form', 'agreement'] as $type) {
+            foreach (['technician', 'customer'] as $role) {
+                $api(2, 'POST', $uri.'/documents/'.$type.'/signatures', $sign($type, $role), 201);
+            }
+        }
+        $submit();
+        $api(4, 'POST', $uri.'/documents/service_form/signatures', $sign('service_form', 'supervisor'), 201);
+        $api(4, 'POST', $uri.'/documents/agreement/signatures', $sign('agreement', 'supervisor'), 201);
+        $api(1, 'POST', $uri.'/documents/service_form/unlock');
+        $cycle = $api(1, 'POST', $uri.'/recoming', [
+            'recoming_type' => 'visit_site', 'planned_visit_at' => now()->addDay()->toDateString(), 'reason' => 'unfinished_previous_work',
+            'sla_mode' => 'duration', 'sla_value' => 2, 'sla_unit' => 'day',
+        ], 201)['data']['data']['cycle'];
+        $suite->check($cycle['service_form_resign_required'] === true && array_filter($snapshot()['signatures']) === [], 'Site retained old Form signatures');
+        $api(2, 'PUT', $uri.'/service-form', ['revision' => $snapshot()['revision']] + $findings('Second visit'));
+        foreach (['technician', 'customer'] as $role) {
+            $api(2, 'POST', $uri.'/documents/service_form/signatures', $sign('service_form', $role), 201);
+        }
+        $signPath = $uri.'/documents/service_form/signatures';
+        $payload = $sign('service_form', 'supervisor');
+        $api(4, 'POST', $signPath, $payload, 409, 'service_form_not_submitted');
+        $suite->check($submit() === 'awaiting_spv_signature', 'Site skipped Supervisor review');
+        $suite->check(! DB::table('satisfaction_links')->where('cycle_id', $cycle['id'])->exists(), 'Site survey issued before Head signed');
+        foreach ($suite->race($ticketId, [$post(4, $signPath, $payload), $post(4, $signPath, $payload)]) as $result) {
+            $suite->expect($result, 201);
+        }
+        $suite->check(DB::table('satisfaction_links')->where('cycle_id', $cycle['id'])->count() === 1, 'Head retry duplicated the survey link');
+        $suite->check(DB::table('ticket_document_publications')->where('cycle_id', $cycle['id'])->count() === 1, 'Head retry duplicated publication');
+    });
+
+    $suite->scenario('All Ticket filters Steps before pagination and puts Closed last', function () use ($suite, $api, &$ticketId) {
+        $params = http_build_query(['steps' => ['closed', 'documentation_published'], 'priority' => ['medium'], 'per_page' => 1]);
+        $uri = '/api/aftersales/tickets?'.$params;
+        $first = $api(4, 'GET', $uri.'&page=1');
+        $second = $api(4, 'GET', $uri.'&page=2');
+        $suite->check($first['total'] === 2 && $first['last_page'] === 2 && $first['data'][0]['progress'] === 'documentation_published', 'All Ticket did not paginate the filtered open ticket first');
+        $suite->check($second['total'] === 2 && $second['data'][0]['id'] === $ticketId && $second['data'][0]['progress'] === 'closed', 'All Ticket did not put Closed last');
+        $activeId = $first['data'][0]['id'];
+        $visitDate = substr((string) DB::table('ticket_visits')->where('ticket_id', $activeId)->max('scheduled_at'), 0, 10);
+        $withVisitDate = $api(4, 'GET', $uri.'&visit_date='.$visitDate);
+        $suite->check($withVisitDate['total'] === 1 && $withVisitDate['data'][0]['id'] === $activeId, 'Visit Date did not intersect with Steps and Priority');
+    });
+
+    $suite->scenario('General Rating credits both valid cycles in full to each assigned technician', function () use ($suite, $api, &$ticketId, &$cycle1, &$cycle2) {
+        DB::table('ticket_technicians')->insert(['ticket_id' => $ticketId, 'user_id' => 5, 'position' => 1]);
+        $responses = TicketSatisfaction::where('ticket_id', $ticketId)->whereIn('cycle_id', [$cycle1, $cycle2])
+            ->whereIn('review_status', ['normal', 'reviewed'])->orderBy('filled_at')->get();
+        $query = http_build_query(['period' => 'custom',
+            'start_date' => $responses->first()->filled_at->toDateString(),
+            'end_date' => $responses->last()->filled_at->toDateString()]);
+        $uri = '/api/dashboard/aftersales/supervisor/general-rating?'.$query;
+        foreach ([1, 3, 4] as $userId) {
+            $report = $api($userId, 'GET', $uri)['data'];
+            $technicians = array_column($report['technicians'], null, 'technician_id');
+            $suite->check($report['rating_scale_max'] === 3 && $technicians[5]['response_count'] === 2, 'Secondary technician did not receive both current-valid responses');
+            $suite->check($technicians[5]['rating'] === 3 && $technicians[2]['response_count'] >= 2, 'General Rating did not credit both technicians in full');
+            $suite->check($technicians[6]['rating'] === null && $technicians[6]['response_count'] === 0, 'Unrated technician did not retain a null rating and zero responses');
+        }
+        $api(2, 'GET', $uri, [], 403);
+    });
+
+    $suite->scenario('Heatmap cells and drill-down share ticket scope and return Step and technician roster', function () use ($suite, $api, &$ticketId) {
+        $ticket = Ticket::findOrFail($ticketId);
+        $root = '/api/dashboard/aftersales/supervisor';
+        $filters = ['period' => 'custom', 'start_date' => $ticket->created_at->toDateString(), 'end_date' => now()->toDateString()];
+        $cell = $root.'/tickets?'.http_build_query($filters + ['metric' => 'problem', 'mode' => 'machine', 'problem' => 'mechanical', 'column' => 'Not set']);
+        foreach ([1, 3, 4] as $userId) {
+            $heatmap = $api($userId, 'GET', $root.'/heatmap?'.http_build_query($filters))['data']['problem']['machine'];
+            $column = array_search('Not set', $heatmap['cols'], true);
+            $row = array_search('mechanical', $heatmap['keys'], true);
+            $page = $api($userId, 'GET', $cell);
+            $suite->check($column !== false && $row !== false && $page['total'] === $heatmap['matrix'][$row][$column], 'Heatmap count differs from the visible drill-down');
+            $details = array_column($page['data'], null, 'id')[$ticketId];
+            $suite->check($details['progress'] === 'closed' && array_column($details['technicians'], 'id') === [2, 5], 'Heatmap did not return the Closed Step and ordered roster');
+        }
+        $other = $api(6, 'GET', $cell);
+        $suite->check(! in_array($ticketId, array_column($other['data'], 'id'), true), 'Unrelated SPV received a ticket outside their detail scope');
+        $api(6, 'GET', '/api/aftersales/tickets/'.$ticketId, [], 403);
+        $api(2, 'GET', $root.'/heatmap', [], 403);
+        $api(2, 'GET', $cell, [], 403);
+        $api(1, 'GET', $root.'/tickets?metric=warranty', [], 403);
     });
 
     echo json_encode(['status' => 'passed', 'mysql' => $version, 'scenarios' => count($suite->results), 'assertions' => $suite->assertions, 'results' => $suite->results], JSON_PRETTY_PRINT | JSON_THROW_ON_ERROR)."\n";

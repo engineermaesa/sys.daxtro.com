@@ -74,6 +74,8 @@ Route::middleware(['api', 'web', 'auth'])->prefix('dashboard/aftersales/technici
 Route::middleware(['api', 'web', 'auth'])->prefix('dashboard/aftersales/supervisor')->name('dashboard.aftersales.supervisor.')->group(function () {
     Route::get('/', [\App\Http\Controllers\Dashboard\SupervisorDashboardController::class, 'summary'])->name('summary');
     Route::get('/tickets', [\App\Http\Controllers\Dashboard\SupervisorDashboardController::class, 'tickets'])->name('tickets');
+    Route::get('/general-rating', [\App\Http\Controllers\Dashboard\SupervisorDashboardController::class, 'generalRating'])->name('general-rating');
+    Route::get('/heatmap', [\App\Http\Controllers\Dashboard\SupervisorDashboardController::class, 'heatmap'])->name('heatmap');
 });
 
 Route::middleware(['api', 'web', 'auth'])->prefix('aftersales/survey-templates')->name('aftersales.survey-templates.')->group(function () {
@@ -599,6 +601,7 @@ Route::group([
         Route::get('/next-code', [DatsTicketController::class, 'nextCode'])->name('next-code');
         Route::get('/exchange-rates', [DatsTicketController::class, 'exchangeRates'])->name('exchange-rates');
         Route::get('/supervisors', [DatsTicketController::class, 'supervisors'])->name('supervisors');
+        Route::get('/assignment-technicians', [DatsTicketController::class, 'assignmentTechnicians'])->name('assignment-technicians');
         Route::get('/ready-to-close', [DatsTicketController::class, 'readyToClose'])->name('ready-to-close');
         Route::post('/{ticket}/happy-call', [DatsTicketController::class, 'happyCall'])->name('happy-call');
         Route::get('/{ticket}', [DatsTicketController::class, 'show'])->name('show');
@@ -628,6 +631,8 @@ Route::group([
         Route::delete('/{ticket}/service-form/diagnosis/photos/{photo}', [\App\Http\Controllers\AfterSales\Dats\ServiceDiagnosisController::class, 'destroy'])->name('diagnosis.photos.destroy');
         Route::put('/{ticket}/service-form', [DatsServiceFormController::class, 'saveDraft'])->name('service-form.update');
         Route::post('/{ticket}/service-form/photo-links', [DatsServiceFormController::class, 'photoLink'])->name('service-form.photo-links');
+        Route::post('/{ticket}/service-form/inspection/photos', [DatsServiceFormController::class, 'uploadInspectionPhoto'])->name('service-form.inspection.photos.store');
+        Route::delete('/{ticket}/service-form/inspection/photos/{photo}', [DatsServiceFormController::class, 'deleteInspectionPhoto'])->name('service-form.inspection.photos.destroy');
         Route::get('/{ticket}/service-form/photos/{photo}', [DatsServiceFormController::class, 'photo'])->name('service-form.photos.show');
         Route::get('/{ticket}/agreement', [DatsAgreementController::class, 'show'])->name('agreement.show');
         Route::put('/{ticket}/agreement', [DatsAgreementController::class, 'saveDraft'])->name('agreement.update');

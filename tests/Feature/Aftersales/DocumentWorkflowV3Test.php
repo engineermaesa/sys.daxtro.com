@@ -9,6 +9,7 @@ use App\Models\Aftersales\TicketDocumentDispatch;
 use App\Models\Aftersales\TicketDocumentPublication;
 use App\Models\Aftersales\TicketServiceForm;
 use App\Models\User;
+use App\Models\UserRole;
 use Illuminate\Database\QueryException;
 use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Support\Facades\DB;
@@ -30,8 +31,18 @@ class DocumentWorkflowV3Test extends TestCase
         config(['app.locked' => false, 'app.debug' => false, 'app.key' => 'base64:'.base64_encode(str_repeat('a', 32))]);
         Storage::fake('local');
         Queue::fake();
+        Schema::create('user_roles', function (Blueprint $t) {
+            $t->id();
+            $t->string('code');
+            $t->softDeletes();
+        });
+        DB::table('user_roles')->insert([
+            ['id' => 1, 'code' => 'technician'], ['id' => 2, 'code' => 'supervisor_after_sales'],
+            ['id' => 3, 'code' => 'after_sales'], ['id' => 4, 'code' => 'head_after_sales'],
+        ]);
         Schema::create('users', function (Blueprint $t) {
             $t->id();
+            $t->unsignedBigInteger('role_id');
             $t->string('name');
             $t->string('email')->nullable();
             $t->softDeletes();
@@ -67,6 +78,7 @@ class DocumentWorkflowV3Test extends TestCase
                 if ($name === 'ticket_logs') {
                     $t->string('step');
                     $t->unsignedBigInteger('actor_user_id')->nullable();
+                    $t->unsignedBigInteger('created_by')->nullable();
                     $t->text('note')->nullable();
                 }
                 if ($name === 'ticket_visits') {
@@ -212,7 +224,12 @@ class DocumentWorkflowV3Test extends TestCase
             $t->timestamps();
         });
         foreach ([1 => 'Technician', 2 => 'SPV', 3 => 'Admin', 4 => 'Head', 5 => 'Other SPV', 6 => 'Other technician'] as $id => $name) {
-            DB::table('users')->insert(['id' => $id, 'name' => $name, 'email' => 'user'.$id.'@example.com']);
+            $role = match ($id) {
+                5 => 2,
+                6 => 1,
+                default => $id,
+            };
+            DB::table('users')->insert(['id' => $id, 'role_id' => $role, 'name' => $name, 'email' => 'user'.$id.'@example.com']);
         }
         DB::table('service_customers')->insert(['id' => 1, 'email' => 'customer@example.com']);
         DB::table('service_customer_products')->insert(['id' => 1]);
@@ -233,6 +250,8 @@ class DocumentWorkflowV3Test extends TestCase
         (require database_path('migrations/2026_10_30_000300_scope_diagnosis_to_ticket_cycles.php'))->up();
         (require database_path('migrations/2026_10_30_000400_add_cycle_sla_setup.php'))->up();
         (require database_path('migrations/2026_11_01_000000_add_service_form_sync_version.php'))->up();
+        (require database_path('migrations/2026_11_26_100000_create_ticket_technicians_table.php'))->up();
+        (require database_path('migrations/2026_11_26_100200_add_recoming_signature_policy.php'))->up();
         $this->login(1);
     }
 
@@ -240,12 +259,13 @@ class DocumentWorkflowV3Test extends TestCase
     {
         $permissions = match ($id) {
             1, 6 => ['aftersales.documents.fill', 'aftersales.tickets.view-own'],
-            2, 5 => ['aftersales.documents.sign', 'aftersales.tickets.view-all'],
-            3 => ['aftersales.tickets.manage', 'aftersales.documentation.submit'],
-            default => ['aftersales.tickets.view-all', 'aftersales.tickets.close'],
+            2, 5 => ['aftersales.documents.sign', 'aftersales.documents.fill', 'aftersales.tickets.view-all', 'aftersales.tickets.view-own'],
+            3 => ['aftersales.tickets.manage', 'aftersales.tickets.assign', 'aftersales.documentation.submit'],
+            default => ['aftersales.documents.sign', 'aftersales.tickets.view-all', 'aftersales.tickets.close'],
         };
         $user = Mockery::mock(User::class)->makePartial();
         $user->setRawAttributes(['id' => $id, 'name' => 'User '.$id]);
+        $user->setRelation('role', UserRole::findOrFail(DB::table('users')->where('id', $id)->value('role_id')));
         $user->shouldReceive('hasPermission')->andReturnUsing(fn ($p) => in_array($p, $permissions, true));
         $this->actingAs($user);
     }
@@ -253,6 +273,75 @@ class DocumentWorkflowV3Test extends TestCase
     private function signature(string $type, string $role)
     {
         return $this->postJson($this->url.'/documents/'.$type.'/signatures', ['role' => $role, 'signature' => self::PNG, 'signer_name' => 'Customer']);
+    }
+
+    public function test_assignment_lookup_and_mixed_team_enforce_the_supervisor_and_shared_access(): void
+    {
+        $ticket = Ticket::firstOrFail();
+        $this->assertDatabaseHas('ticket_technicians', ['ticket_id' => $ticket->id, 'user_id' => 1, 'position' => 0]);
+
+        $this->login(3);
+        $base = '/api/aftersales/tickets';
+        $this->getJson($base.'/assignment-technicians')->assertOk()
+            ->assertJsonFragment(['id' => 2, 'name' => 'SPV', 'role_code' => 'supervisor_after_sales'])
+            ->assertJsonMissing(['name' => 'Head']);
+        $this->getJson($base.'/supervisors?technician_ids[]=1')
+            ->assertOk()->assertJsonPath('head_required', false)->assertJsonCount(2, 'data');
+        $this->getJson($base.'/supervisors?technician_ids[]=1&technician_ids[]=2')
+            ->assertOk()->assertJsonPath('selected_supervisor_id', 4)->assertJsonCount(1, 'data');
+        $this->postJson($this->url.'/assign', ['technician_ids' => [1, 2], 'supervisor_id' => 5])
+            ->assertUnprocessable()->assertJsonValidationErrors('supervisor_id');
+        $this->postJson($this->url.'/assign', ['technician_ids' => [3]])
+            ->assertUnprocessable()->assertJsonValidationErrors('technician_ids');
+        $this->postJson($this->url.'/assign', ['technician_ids' => []])->assertUnprocessable();
+        $this->postJson($this->url.'/assign', ['technician_ids' => [1, 2, 6]])
+            ->assertOk()->assertJsonPath('data.data.supervisor_id', 4)
+            ->assertJsonPath('data.data.assigned_technician_id', 1)
+            ->assertJsonPath('data.data.technicians.1.id', 2)->assertJsonPath('data.data.technicians.2.id', 6);
+        $this->postJson($this->url.'/assign', ['assigned_technician_id' => 1])
+            ->assertOk()->assertJsonCount(3, 'data.data.technicians');
+
+        $this->login(4);
+        $this->getJson($this->url.'/agreement')->assertOk()->assertJsonPath('data.can.review_supervisor', true);
+        $this->putJson($this->url.'/agreement', ['customer_name' => 'Head'])->assertForbidden();
+        $this->postJson($this->url.'/assign', ['technician_ids' => [1]])->assertForbidden();
+
+        $this->login(2);
+        $this->getJson($this->url.'/agreement')->assertOk()->assertJsonPath('data.can.fill', true);
+        $this->putJson($this->url.'/agreement', ['customer_name' => 'Shared'])->assertOk();
+        $this->signature('agreement', 'supervisor')->assertForbidden();
+        // Even a stale imported self-supervisor record must fail at the signing endpoint.
+        $ticket->fresh()->update(['supervisor_id' => 2]);
+        $this->signature('agreement', 'supervisor')->assertForbidden();
+        $this->login(4);
+        $this->signature('agreement', 'supervisor')->assertForbidden();
+        $ticket->fresh()->update(['supervisor_id' => 4]);
+
+        $this->login(6);
+        $this->getJson($this->url.'/agreement')->assertOk()->assertJsonPath('data.customer_name', 'Shared');
+        $stale = $this->revision();
+        $this->login(1);
+        $this->putForm(['diagnosis' => [['field' => 'problem', 'body' => 'First technician saved']]])->assertOk();
+        $this->login(6);
+        $this->putForm(['revision' => $stale, 'diagnosis' => [['field' => 'problem', 'body' => 'Stale draft']]])
+            ->assertConflict()->assertJsonPath('code', 'service_form_conflict');
+
+        $this->login(3);
+        $beforeRemoval = $this->revision();
+        $this->postJson($this->url.'/assign', ['technician_ids' => [1, 2]])->assertOk();
+        $this->assertNotSame($beforeRemoval, $this->revision());
+        $this->assertSame('repair', $ticket->fresh()->progress);
+        $this->assertFalse(Ticket::assignedTo(6)->whereKey($ticket->id)->exists());
+        $this->assertDatabaseCount('ticket_agreements', 1);
+        $this->assertDatabaseCount('ticket_service_forms', 1);
+        $this->login(6);
+        $this->getJson($this->url.'/agreement')->assertForbidden();
+        $this->getJson($this->url.'/service-form')->assertForbidden();
+
+        $this->prepare();
+        $this->login(4);
+        $this->signature('agreement', 'supervisor')->assertCreated();
+        $this->signature('service_form', 'supervisor')->assertCreated();
     }
 
     private function revision(): ?string
@@ -537,6 +626,30 @@ class DocumentWorkflowV3Test extends TestCase
         $this->assertSame(1, DB::table('ticket_logs')->where('step', 'documentation_published')->count());
     }
 
+    public function test_head_can_review_and_sign_both_documents_only_as_the_assigned_supervisor(): void
+    {
+        $this->prepare();
+        $this->submitForm()->assertOk();
+        $this->login(4);
+
+        $this->getJson($this->url.'/documents')->assertOk()
+            ->assertJsonPath('data.documents.service_form.can.review_supervisor', false)
+            ->assertJsonPath('data.documents.agreement.can.review_supervisor', false);
+        $this->signature('service_form', 'supervisor')->assertForbidden();
+        $this->signature('agreement', 'supervisor')->assertForbidden();
+
+        Ticket::firstOrFail()->update(['supervisor_id' => 4]);
+
+        $this->getJson($this->url.'/documents')->assertOk()
+            ->assertJsonPath('data.documents.service_form.can.review_supervisor', true)
+            ->assertJsonPath('data.documents.service_form.can.sign_supervisor', true)
+            ->assertJsonPath('data.documents.agreement.can.review_supervisor', true)
+            ->assertJsonPath('data.documents.agreement.can.sign_supervisor', true);
+        $this->signature('service_form', 'supervisor')->assertCreated();
+        $this->signature('agreement', 'supervisor')->assertCreated()
+            ->assertJsonPath('data.status', 'documentation_published');
+    }
+
     public function test_tc007_complete_agreement_can_be_signed_while_the_form_is_still_incomplete(): void
     {
         $this->prepare();
@@ -645,40 +758,96 @@ class DocumentWorkflowV3Test extends TestCase
         \App\Services\Aftersales\TicketDocuments::attachPhoto($value, \Illuminate\Http\UploadedFile::fake()->image('photo.jpg'), Ticket::first(), 1);
     }
 
-    public function test_unlock_and_recoming_resubmit_preserve_signatures_form_and_agreement(): void
+    public function test_site_recoming_requires_new_form_signatures_and_publishes_one_link_after_head_signs(): void
     {
         $this->publishInOrder(['service_form', 'agreement']);
-        $signatures = DB::table('ticket_signatures')->orderBy('id')->get()->toJson();
+        $ticket = Ticket::firstOrFail();
+        $form = $ticket->serviceForm;
+        $oldFormPaths = $form->signatures()->pluck('file_path')->all();
+        $agreementSignatures = $ticket->agreement->signatures()->pluck('id')->sort()->values()->all();
         $agreement = DB::table('ticket_agreements')->first();
-        $files = Storage::disk('local')->allFiles('ticket-signatures');
+        $ticket->update(['supervisor_id' => 4]);
         $this->login(3);
         $this->postJson($this->url.'/documents/service_form/unlock')->assertOk()->assertJsonPath('data.locked', false);
-        $this->assertSame($signatures, DB::table('ticket_signatures')->orderBy('id')->get()->toJson());
-        $this->assertSame($files, Storage::disk('local')->allFiles('ticket-signatures'));
-        $this->postJson($this->url.'/recoming', ['recoming_type' => 'visit_site', 'reason' => 'unfinished_previous_work', 'planned_visit_at' => now()->addDays(2)->format('Y-m-d H:i:s')] + $this->sla())->assertCreated();
+        $this->assertSame($oldFormPaths, $form->signatures()->pluck('file_path')->all());
+        $cycleId = $this->postJson($this->url.'/recoming', ['recoming_type' => 'visit_site', 'reason' => 'unfinished_previous_work', 'planned_visit_at' => now()->addDays(2)->format('Y-m-d H:i:s')] + $this->sla())
+            ->assertCreated()->assertJsonPath('data.data.cycle.service_form_resign_required', true)->json('data.data.cycle_id');
+        $this->assertSame(0, $form->signatures()->count());
+        Storage::disk('local')->assertMissing($oldFormPaths);
         $this->postJson($this->url.'/documents/agreement/unlock')->assertConflict()->assertJsonPath('code', 'agreement_already_published');
+        $this->getJson($this->url.'/survey-link')->assertOk()->assertJsonPath('data.url', null);
+
         $this->login(1);
-        $this->submitForm($this->findings())->assertOk()->assertJsonPath('data.documentation_status', 'documentation_published');
-        $this->submitForm()->assertOk();
-        $this->assertSame($signatures, DB::table('ticket_signatures')->orderBy('id')->get()->toJson());
+        $this->getJson($this->url.'/service-form')->assertOk()
+            ->assertJsonPath('data.status', 'incomplete')->assertJsonPath('data.service_form_resign_required', true)
+            ->assertJsonPath('data.signatures.technician', null)->assertJsonPath('data.signatures.customer', null)
+            ->assertJsonPath('data.signatures.supervisor', null);
+        $this->putForm($this->findings())->assertOk()->assertJsonPath('data.can.submit', false);
+        $this->submitForm()->assertUnprocessable()->assertJsonPath('code', 'service_form_incomplete');
+        $this->signature('service_form', 'technician')->assertCreated();
+        $this->signature('service_form', 'customer')->assertCreated();
+        $this->login(4);
+        $this->getJson($this->url.'/service-form')->assertOk()->assertJsonPath('data.can.sign_supervisor', false);
+        $this->signature('service_form', 'supervisor')->assertConflict()->assertJsonPath('code', 'service_form_not_submitted');
+
+        $this->login(1);
+        $this->submitForm()->assertOk()->assertJsonPath('data.documentation_status', 'awaiting_spv_signature');
+        $this->assertDatabaseMissing('satisfaction_links', ['cycle_id' => $cycleId]);
+        $this->login(3);
+        $this->postJson($this->url.'/documents/service_form/unlock')->assertOk()
+            ->assertJsonPath('data.status', 'incomplete')->assertJsonPath('data.signatures.technician', null);
+        $this->postJson($this->url.'/documents/service_form/unlock')->assertUnprocessable();
+
+        $this->login(1);
+        $this->signature('service_form', 'technician')->assertCreated();
+        $this->signature('service_form', 'customer')->assertCreated();
+        $this->submitForm()->assertOk()->assertJsonPath('data.documentation_status', 'awaiting_spv_signature');
+        $this->login(2);
+        $this->signature('service_form', 'supervisor')->assertForbidden();
+        $this->login(4);
+        $this->getJson($this->url.'/service-form')->assertOk()->assertJsonPath('data.can.sign_supervisor', true);
+        $this->signature('service_form', 'supervisor')->assertCreated()->assertJsonPath('data.status', 'documentation_published');
+        $this->signature('service_form', 'supervisor')->assertCreated();
+        $this->assertEquals($agreementSignatures, $ticket->agreement->signatures()->pluck('id')->sort()->values()->all());
         $this->assertEquals($agreement, DB::table('ticket_agreements')->first());
         $this->assertDatabaseCount('ticket_service_forms', 1);
         $this->assertDatabaseCount('ticket_agreements', 1);
         $this->assertDatabaseCount('ticket_document_publications', 2);
         $this->assertDatabaseCount('satisfaction_links', 2);
-        $this->assertDatabaseHas('tickets', ['assigned_technician_id' => 1]);
+        $this->assertDatabaseHas('satisfaction_links', ['cycle_id' => $cycleId, 'status' => 'active']);
         Queue::assertPushed(SendTicketDocumentEmail::class, 12);
+    }
+
+    public function test_site_recoming_grandfathers_a_form_unlocked_before_release(): void
+    {
+        $this->publishInOrder(['service_form', 'agreement']);
+        $signatures = DB::table('ticket_signatures')->orderBy('id')->get()->toJson();
+        $this->login(3);
+        $this->postJson($this->url.'/documents/service_form/unlock')->assertOk();
+        DB::table('ticket_service_forms')->update(['unlocked_with_recoming_signature_policy' => false]);
+        $this->postJson($this->url.'/recoming', ['recoming_type' => 'visit_site', 'reason' => 'unfinished_previous_work',
+            'planned_visit_at' => now()->addDays(2)->format('Y-m-d H:i:s')] + $this->sla())
+            ->assertCreated()->assertJsonPath('data.data.cycle.service_form_resign_required', false);
+
+        $this->login(1);
+        $this->submitForm($this->findings())->assertOk()->assertJsonPath('data.documentation_status', 'documentation_published');
+        $this->assertSame($signatures, DB::table('ticket_signatures')->orderBy('id')->get()->toJson());
     }
 
     public function test_phone_call_publication_does_not_issue_a_site_survey_link(): void
     {
         $this->publishInOrder(['service_form', 'agreement']);
+        $signatures = DB::table('ticket_signatures')->orderBy('id')->get()->toJson();
         $this->login(3);
         $this->postJson($this->url.'/documents/service_form/unlock')->assertOk();
         $this->postJson($this->url.'/recoming', ['recoming_type' => 'phone_call', 'reason' => 'unfinished_previous_work', 'planned_call_at' => now()->addDays(2)->format('Y-m-d H:i:s')] + $this->sla())->assertCreated();
         DB::table('ticket_photos')->delete(); // OQ-06: phone-call completion must not require site photos.
         $this->login(1);
+        $this->getJson($this->url.'/service-form')->assertOk()
+            ->assertJsonPath('data.can.sign_technician', false)->assertJsonPath('data.can.sign_customer', false);
+        $this->signature('service_form', 'technician')->assertConflict()->assertJsonPath('code', 'phone_call_keeps_signatures');
         $this->submitForm($this->findings())->assertOk()->assertJsonPath('data.documentation_status', 'documentation_published');
+        $this->assertSame($signatures, DB::table('ticket_signatures')->orderBy('id')->get()->toJson());
         $this->assertDatabaseCount('satisfaction_links', 1);
         $this->assertDatabaseHas('ticket_document_publications', ['cycle_id' => 2, 'satisfaction_link_id' => null]);
         $this->assertDatabaseHas('ticket_cycles', ['id' => 2, 'survey_template_id' => 2]);

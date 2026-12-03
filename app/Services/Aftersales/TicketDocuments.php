@@ -54,8 +54,7 @@ class TicketDocuments
 
         if (! TicketAgreement::where('ticket_id', $ticket->id)->exists()) {
             $template = RefAgreementTemplate::active();
-            TicketAgreement::create([
-                'ticket_id' => $ticket->id,
+            TicketAgreement::firstOrCreate(['ticket_id' => $ticket->id], [
                 'ref_agreement_template_id' => $template->id,
                 'template_version' => $template->version,
                 'accepted_clauses' => [],
@@ -90,12 +89,13 @@ class TicketDocuments
 
     public static function isTechnician(User $user, Ticket $ticket): bool
     {
-        return $ticket->assigned_technician_id === $user->id && $user->hasPermission('aftersales.documents.fill');
+        return $ticket->hasTechnician($user->id) && $user->hasPermission('aftersales.documents.fill');
     }
 
     public static function isSupervisor(User $user, Ticket $ticket): bool
     {
-        return $ticket->supervisor_id === $user->id && $user->hasPermission('aftersales.documents.sign');
+        return $ticket->supervisor_id === $user->id && $user->hasPermission('aftersales.documents.sign')
+            && ! $ticket->hasTechnician($user->id);
     }
 
     public static function isManager(User $user): bool
@@ -130,20 +130,24 @@ class TicketDocuments
         abort_unless(self::canListTickets($user), 403);
 
         if (self::isSupervisorScoped($user)) {
-            return $query->where('supervisor_id', $user->id);
+            return $query->where(fn (Builder $query) => $query->where('supervisor_id', $user->id)
+                ->orWhere(fn (Builder $query) => $query->assignedTo($user->id)));
         }
 
-        return self::canViewAll($user) ? $query : $query->where('assigned_technician_id', $user->id);
+        return self::canViewAll($user) ? $query : $query->assignedTo($user->id);
     }
 
     public static function authorizeView(User $user, Ticket $ticket): void
     {
         if (self::isSupervisorScoped($user)) {
-            abort_unless(self::canListTickets($user) && $ticket->supervisor_id === $user->id, 403);
+            abort_unless(self::canListTickets($user)
+                && ($ticket->supervisor_id === $user->id || $ticket->hasTechnician($user->id)), 403);
 
             return;
         }
-        abort_unless(self::canViewAll($user) || self::isTechnician($user, $ticket) || ($ticket->assigned_technician_id === $user->id && $user->hasPermission('aftersales.tickets.view-own')), 403);
+        abort_unless(self::canViewAll($user)
+            || (($user->hasPermission('aftersales.tickets.view-own') || $user->hasPermission('aftersales.documents.fill'))
+                && $ticket->hasTechnician($user->id)), 403);
     }
 
     public static function can(User $user, Ticket $ticket, TicketServiceForm|TicketAgreement $doc): array
@@ -157,13 +161,15 @@ class TicketDocuments
             $open = $ticket->progress !== TicketLog::STEP_CLOSED;
             $published = TicketDocumentWorkflow::status($ticket) === 'documentation_published';
             $type = $doc instanceof TicketServiceForm ? self::TYPE_FORM : self::TYPE_AGREEMENT;
+            $phoneForm = $type === self::TYPE_FORM && TicketRecomings::isPhoneCall($ticket);
+            $waitingForSubmit = $type === self::TYPE_FORM && $cycle?->service_form_resign_required && ! $cycle->service_form_submitted_at;
 
             return [
                 'review_supervisor' => $sup,
                 'fill' => $draft && $tech && ! $published,
-                'sign_technician' => $draft && $tech && ! $published,
-                'sign_customer' => $draft && $tech && ! $published,
-                'sign_supervisor' => $open && $sup && ! $published
+                'sign_technician' => $draft && $tech && ! $published && ! $phoneForm,
+                'sign_customer' => $draft && $tech && ! $published && ! $phoneForm,
+                'sign_supervisor' => $open && $sup && ! $published && ! $phoneForm && ! $waitingForSubmit
                     && $doc->status !== 'saved' && self::completeness($ticket, $type, false)['complete'],
                 'save' => false,
                 'submit' => $doc instanceof TicketServiceForm && TicketDocumentWorkflow::canSubmit($ticket, $doc, $user),
@@ -197,7 +203,7 @@ class TicketDocuments
         $phoneCall = TicketDocumentWorkflow::enabled($ticket)
             && TicketRecomings::current($ticket)?->recoming_type === \App\Models\Aftersales\TicketRecoming::TYPE_PHONE_CALL;
         $typeId = $ticket->customerProduct?->ref_product_type_id;
-        $inspections = $form->inspections()->with('values.photo')->get()->keyBy('ref_inspection_item_id');
+        $inspections = $form->inspections()->with('values.photos')->get()->keyBy('ref_inspection_item_id');
 
         $groups = [];
         foreach ($form->template->items()->with(['fields', 'group'])->get() as $item) {
@@ -208,7 +214,7 @@ class TicketDocuments
 
             $fields = $item->fields->map(function (RefInspectionField $field) use ($values, $ticket, $phoneCall) {
                 $value = $values->get($field->id);
-                $photo = $value?->photo;
+                $photos = $value?->photos->map(fn (TicketPhoto $photo) => self::photoResource($ticket, $photo)) ?? collect();
 
                 return [
                     'id' => $field->id,
@@ -224,12 +230,8 @@ class TicketDocuments
                     'required_when' => $field->required_when,
                     'value' => $field->is_multiple && $value?->value ? json_decode($value->value, true) : $value?->value,
                     'photo_required' => ! $phoneCall && $field->type === RefInspectionField::TYPE_NUMBER,
-                    'photo' => $photo ? [
-                        'id' => $photo->id,
-                        'captured_at' => $photo->captured_at,
-                        'url' => route('aftersales.tickets.service-form.photos.show', [$ticket->id, $photo->id], false),
-                        'thumbnail_url' => route('aftersales.tickets.service-form.photos.show', [$ticket->id, $photo->id], false).'?thumb=1',
-                    ] : null,
+                    'photo' => $photos->last(),
+                    'photos' => $photos->all(),
                 ];
             })->values()->all();
 
@@ -256,9 +258,8 @@ class TicketDocuments
         $missing = [];
         $counts = [];
 
+        $phoneForm = $type === self::TYPE_FORM && TicketDocumentWorkflow::enabled($ticket) && TicketRecomings::isPhoneCall($ticket);
         if ($type === self::TYPE_FORM) {
-            $phoneCall = TicketDocumentWorkflow::enabled($ticket)
-                && TicketRecomings::current($ticket)?->recoming_type === \App\Models\Aftersales\TicketRecoming::TYPE_PHONE_CALL;
             $product = $ticket->customerProduct;
             $unitMissing = collect(self::UNIT_FIELDS)->filter(fn ($f) => blank($product?->{$f}))->values()->all();
             if (blank($ticket->service_type)) {
@@ -288,7 +289,7 @@ class TicketDocuments
                             || ($field['required_when'] && in_array($field['required_when'], $checklistValues, true));
                         if ($required && blank($field['value'])) {
                             $emptyFields++;
-                        } elseif (! $phoneCall && $field['type'] === RefInspectionField::TYPE_NUMBER && filled($field['value']) && ! $field['photo']) {
+                        } elseif (! $phoneForm && $field['type'] === RefInspectionField::TYPE_NUMBER && filled($field['value']) && ! $field['photo']) {
                             $noPhoto++;
                         }
                     }
@@ -298,7 +299,7 @@ class TicketDocuments
             $unfilled && $missing[] = "{$unfilled} inspection item(s) have no status";
             $emptyFields && $missing[] = "{$emptyFields} field(s) are empty";
             $noPhoto && $missing[] = "{$noPhoto} number field(s) have no photo";
-            $missing = array_merge($missing, app(ServiceDiagnosis::class)->missing($doc, ! $phoneCall, $ticket));
+            $missing = array_merge($missing, app(ServiceDiagnosis::class)->missing($doc, ! $phoneForm, $ticket));
         } else {
             $keys = $doc->template->clauseKeys();
             $unchecked = count(array_diff($keys, $doc->accepted_clauses ?? []));
@@ -309,7 +310,7 @@ class TicketDocuments
 
         $signed = $doc->signatures()->pluck('role')->all();
         $roles = $requireSupervisor ? TicketSignature::ROLES : ['technician', 'customer'];
-        $unsigned = array_values(array_diff($roles, $signed));
+        $unsigned = $phoneForm ? [] : array_values(array_diff($roles, $signed));
         $counts['signatures_missing'] = $unsigned;
         foreach ($unsigned as $role) {
             $missing[] = ucfirst($role).' signature is missing';
@@ -499,78 +500,90 @@ class TicketDocuments
         $agreement->save();
     }
 
-    public static function deletePhotos(TicketInspectionValue $value): void
+    private static function deletePhoto(TicketPhoto $photo): void
     {
-        TicketPhoto::where('ticket_inspection_value_id', $value->id)->get()->each(function (TicketPhoto $p) {
-            Storage::disk('local')->delete(array_filter([$p->file_path, $p->thumbnail_path]));
-            $p->delete();
-        });
+        $photo->delete();
+        DB::afterCommit(fn () => Storage::disk('local')->delete(array_filter([$photo->file_path, $photo->thumbnail_path])));
     }
 
-    public static function attachPhoto(TicketInspectionValue $value, UploadedFile $file, Ticket $ticket, ?int $userId): TicketPhoto
+    private static function deletePhotos(TicketInspectionValue $value): void
     {
-        if (TicketDocumentWorkflow::enabled($ticket)) {
-            return DB::transaction(function () use ($value, $file, $ticket, $userId) {
-                $ticket = Ticket::whereKey($ticket->id)->lockForUpdate()->firstOrFail();
-                $form = TicketServiceForm::whereKey($value->inspection->ticket_service_form_id)->lockForUpdate()->firstOrFail();
-                abort_if($form->isLocked() || $ticket->progress === TicketLog::STEP_CLOSED, 422, 'The Service Form is locked.');
-                if (TicketDocumentWorkflow::status($ticket) === 'documentation_published') {
-                    TicketDocumentWorkflow::error(409, 'cycle_already_published', 'Schedule a new Recoming cycle before editing this form.');
-                }
+        $value->photos()->get()->each(self::deletePhoto(...));
+    }
 
-                abort_unless($userId !== null && $ticket->assigned_technician_id === $userId, 403, 'This camera link must belong to the assigned technician.');
-                $photo = self::storePhoto($value, $file, $ticket);
+    public static function photoResource(Ticket $ticket, TicketPhoto $photo): array
+    {
+        $url = route('aftersales.tickets.service-form.photos.show', [$ticket->id, $photo->id], false);
+
+        return [
+            'id' => $photo->id, 'caption' => $photo->caption, 'captured_at' => $photo->captured_at,
+            'url' => $url, 'thumbnail_url' => $url.'?thumb=1',
+        ];
+    }
+
+    public static function attachPhoto(TicketInspectionValue $value, UploadedFile $file, Ticket $ticket, ?int $userId, ?Carbon $capturedAt = null, ?string $caption = null): TicketPhoto
+    {
+        $paths = [];
+        try {
+            return DB::transaction(function () use ($value, $file, $ticket, $userId, $capturedAt, $caption, &$paths) {
+                $ticket = Ticket::whereKey($ticket->id)->lockForUpdate()->firstOrFail();
+                $form = self::editablePhotoForm($ticket, $userId);
+                $value = TicketInspectionValue::with(['field', 'inspection.item'])
+                    ->whereHas('inspection', fn ($query) => $query->where('ticket_service_form_id', $form->id))
+                    ->findOrFail($value->id);
+                $typeId = $ticket->customerProduct?->ref_product_type_id;
+                abort_unless($value->field->type === RefInspectionField::TYPE_NUMBER
+                    && $value->inspection->status !== 'na'
+                    && $value->inspection->item->appliesToType($typeId === null ? null : (int) $typeId), 422, 'Photos require an applicable number field.');
+                abort_if(blank($value->value), 422, 'Enter the value before attaching a photo.');
+                abort_if($value->photos()->count() >= 5, 422, 'This field already has five photos.');
+
+                $jpeg = ServiceFormImage::jpeg($file);
+                $base = 'ticket-inspection-photos/'.$ticket->id.'/'.Str::uuid();
+                $paths = [$base.'.jpg', $base.'-thumb.jpg'];
+                $disk = Storage::disk('local');
+                abort_unless($disk->put($paths[0], $jpeg) && $disk->put($paths[1], ServiceFormImage::thumbnail($jpeg)), 500, 'Could not store the photo. Retry the upload.');
+                $photo = $value->photos()->create([
+                    'ticket_id' => $ticket->id,
+                    'category' => TicketPhoto::CATEGORY_INSPECTION,
+                    'sequence' => (TicketPhoto::withTrashed()->where('ticket_id', $ticket->id)->where('category', TicketPhoto::CATEGORY_INSPECTION)->max('sequence') ?? 0) + 1,
+                    'file_path' => $paths[0],
+                    'file_name' => $file->getClientOriginalName(),
+                    'captured_at' => $capturedAt,
+                    'caption' => $caption,
+                    'thumbnail_path' => $paths[1],
+                ]);
                 TicketCycleEdits::record($ticket, $userId);
 
                 return $photo;
             });
+        } catch (\Throwable $error) {
+            Storage::disk('local')->delete($paths);
+            throw $error;
         }
-
-        return self::storePhoto($value, $file, $ticket);
     }
 
-    private static function storePhoto(TicketInspectionValue $value, UploadedFile $file, Ticket $ticket): TicketPhoto
+    public static function removeInspectionPhoto(Ticket $ticket, TicketPhoto $photo, int $userId): void
     {
-        abort_if(blank($value->value), 422, 'Enter the value before attaching a photo.');
-
-        $dir = 'ticket-inspection-photos/'.$ticket->id;
-        $path = $file->store($dir, 'local');
-        $thumb = self::makeThumbnail($file, $dir);
-
-        self::deletePhotos($value);
-
-        return TicketPhoto::create([
-            'ticket_id' => $ticket->id,
-            'ticket_inspection_value_id' => $value->id,
-            'category' => TicketPhoto::CATEGORY_INSPECTION,
-            'sequence' => (TicketPhoto::withTrashed()->where('ticket_id', $ticket->id)->where('category', TicketPhoto::CATEGORY_INSPECTION)->max('sequence') ?? 0) + 1,
-            'file_path' => $path,
-            'file_name' => $file->getClientOriginalName(),
-            'captured_at' => Carbon::now('Asia/Jakarta'),
-            'thumbnail_path' => $thumb,
-        ]);
+        DB::transaction(function () use ($ticket, $photo, $userId) {
+            $ticket = Ticket::whereKey($ticket->id)->lockForUpdate()->firstOrFail();
+            self::editablePhotoForm($ticket, $userId);
+            $photo = $ticket->photos()->where('category', TicketPhoto::CATEGORY_INSPECTION)->findOrFail($photo->id);
+            self::deletePhoto($photo);
+            TicketCycleEdits::record($ticket, $userId);
+        });
     }
 
-    private static function makeThumbnail(UploadedFile $file, string $dir): ?string
+    private static function editablePhotoForm(Ticket $ticket, ?int $userId): TicketServiceForm
     {
-        $src = @imagecreatefromstring((string) file_get_contents($file->getRealPath()));
-        if (! $src) {
-            return null;
+        abort_unless($userId !== null && $ticket->hasTechnician($userId), 403, 'Only an assigned technician can edit inspection photos.');
+        $form = $ticket->serviceForm()->lockForUpdate()->firstOrFail();
+        abort_if($form->isLocked() || $ticket->progress === TicketLog::STEP_CLOSED, 422, 'The Service Form is locked.');
+        if (TicketDocumentWorkflow::status($ticket) === 'documentation_published') {
+            TicketDocumentWorkflow::error(409, 'cycle_already_published', 'Schedule a new Recoming cycle before editing this form.');
         }
 
-        $w = imagesx($src);
-        $h = imagesy($src);
-        $nw = min(400, $w);
-        $nh = (int) round($h * $nw / max(1, $w));
-        $dst = imagecreatetruecolor($nw, $nh);
-        imagecopyresampled($dst, $src, 0, 0, 0, 0, $nw, $nh, $w, $h);
-
-        ob_start();
-        imagejpeg($dst, null, 80);
-        $path = $dir.'/thumb-'.Str::uuid().'.jpg';
-        Storage::disk('local')->put($path, (string) ob_get_clean());
-
-        return $path;
+        return $form;
     }
 
     public static function sign(Ticket $ticket, TicketServiceForm|TicketAgreement $doc, User $user, string $role, string $dataUri, ?string $signerName, Request $request): TicketSignature
@@ -687,40 +700,45 @@ class TicketDocuments
     {
         abort_unless(self::isManager($user), 403);
         $doc = self::document($ticket, $type);
-        abort_if(! $doc->isLocked(), 422, 'This document is not saved.');
 
-        DB::transaction(function () use ($doc, $user, $type, $ticket) {
+        return DB::transaction(function () use ($doc, $user, $type, $ticket) {
             $preserveSignatures = false;
+            $policy = [];
+            $ticket = Ticket::whereKey($ticket->id)->lockForUpdate()->firstOrFail();
+            $doc = $doc->newQuery()->whereKey($doc->id)->lockForUpdate()->firstOrFail();
+            abort_if(! $doc->isLocked(), 422, 'This document is not saved.');
             if (TicketDocumentWorkflow::enabled($ticket)) {
-                $ticket = Ticket::whereKey($ticket->id)->lockForUpdate()->firstOrFail();
                 abort_if($ticket->progress === TicketLog::STEP_CLOSED, 422, 'This ticket is already closed.');
-                $doc = $doc->newQuery()->whereKey($doc->id)->lockForUpdate()->firstOrFail();
-                if ($type === self::TYPE_AGREEMENT && ($ticket->currentCycle->cycle_no > 1 || TicketDocumentWorkflow::status($ticket) === 'documentation_published')) {
+                $cycle = $ticket->currentCycle()->lockForUpdate()->firstOrFail();
+                $published = $cycle->documentation_status === 'documentation_published';
+                if ($type === self::TYPE_AGREEMENT && ($cycle->cycle_no > 1 || $published)) {
                     TicketDocumentWorkflow::error(409, 'agreement_already_published', 'The published Agreement remains valid for Recoming.');
                 }
-                $preserveSignatures = $type === self::TYPE_FORM
-                    && ($ticket->currentCycle->cycle_no > 1 || TicketDocumentWorkflow::status($ticket) === 'documentation_published');
-                if (TicketDocumentWorkflow::status($ticket) !== 'documentation_published') {
-                    $ticket->currentCycle()->update(['documentation_status' => 'incomplete', 'service_form_submitted_at' => null, 'service_form_submitted_by' => null]);
+                if ($type === self::TYPE_FORM) {
+                    $policy = ['unlocked_with_recoming_signature_policy' => true];
+                    $preserveSignatures = $published || ($cycle->cycle_no > 1 && ! $cycle->service_form_resign_required);
+                }
+                if (! $published) {
+                    $cycle->update(['documentation_status' => 'incomplete', 'service_form_submitted_at' => null, 'service_form_submitted_by' => null]);
                 }
             }
-            $doc->signatures()->get()->each(function (TicketSignature $s) use ($ticket, $preserveSignatures) {
-                if ($preserveSignatures) {
-                    return;
-                }
-                if (TicketDocumentWorkflow::enabled($ticket)) {
-                    DB::afterCommit(fn () => Storage::disk('local')->delete($s->file_path));
-                } else {
-                    Storage::disk('local')->delete($s->file_path);
-                }
-                $s->delete();
-            });
-            $doc->update(['status' => 'draft', 'saved_at' => null, 'saved_by_user_id' => null, 'unlocked_at' => Carbon::now('Asia/Jakarta'), 'unlocked_by_user_id' => $user->id]);
+            if (! $preserveSignatures) {
+                self::clearSignatures($doc);
+            }
+            $doc->update(['status' => 'draft', 'saved_at' => null, 'saved_by_user_id' => null, 'unlocked_at' => Carbon::now('Asia/Jakarta'), 'unlocked_by_user_id' => $user->id] + $policy);
 
             ActivityLogger::writeLog('aftersales.document.unlock', "Unlocked {$type} of ticket {$ticket->ticket_code}", $doc, [], $user);
-        });
 
-        return $doc->refresh();
+            return $doc->refresh();
+        });
+    }
+
+    public static function clearSignatures(TicketServiceForm|TicketAgreement $doc): void
+    {
+        foreach ($doc->signatures()->get() as $signature) {
+            $signature->delete();
+            DB::afterCommit(fn () => Storage::disk('local')->delete($signature->file_path));
+        }
     }
 
     public static function queuePublication(Ticket $ticket, int $publicationId): void

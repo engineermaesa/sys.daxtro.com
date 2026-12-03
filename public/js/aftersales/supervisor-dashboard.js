@@ -489,7 +489,183 @@
         }
     }
 
-    async function openTickets(filters, page = 1) {
+    // BE-06: technicians[] (roster); fallback string technician
+    function technicianNames(ticket) {
+        const names = (ticket.technicians || []).map((t) => t.name).filter(Boolean);
+        return names.join(", ") || ticket.technician || "-";
+    }
+
+    // AS-DSH-01..05: popup General Rating per technician (periode mengikuti dashboard, OQ-23)
+    let ratingAborter;
+    function ratingListHtml(data) {
+        const max = data.rating_scale_max;
+        if (!data.technicians.length)
+            return '<p class="spv-drill-empty">No technicians found.</p>';
+        return data.technicians
+            .map((t) => {
+                const score =
+                    t.rating === null
+                        ? "-"
+                        : `${Number(t.rating).toFixed(1)} / ${max}`;
+                const count = `${t.response_count} ${t.response_count === 1 ? "response" : "responses"}`;
+                return `<div class="spv-drill-card spv-rating-row">
+                    <div class="spv-rating-name">${escapeHtml(t.name)}<span>${escapeHtml(count)}</span></div>
+                    <div class="spv-rating-score">${escapeHtml(score)}</div>
+                </div>`;
+            })
+            .join("");
+    }
+
+    async function loadRating(sheet) {
+        ratingAborter?.abort();
+        const controller = (ratingAborter = new AbortController());
+        const body = sheet.querySelector(".spv-drill-body");
+        body.innerHTML = '<p class="spv-drill-empty">Loading…</p>';
+        try {
+            const response = await fetch(
+                root.dataset.ratingApi + "?" + params(),
+                {
+                    headers: { Accept: "application/json" },
+                    signal: controller.signal,
+                },
+            );
+            if (response.status === 403) {
+                body.innerHTML =
+                    '<p class="spv-drill-empty">You don\'t have access to this data.</p>';
+                return;
+            }
+            if (!response.ok) throw new Error("Unable to load ratings.");
+            const { data } = await response.json();
+            if (controller.signal.aborted) return;
+            sheet.querySelector(".spv-drill-sub").textContent =
+                `Period: ${data.period.start} – ${data.period.end}`;
+            body.innerHTML = ratingListHtml(data);
+        } catch (error) {
+            if (error.name === "AbortError") return;
+            body.innerHTML =
+                '<p class="spv-drill-empty">Unable to load ratings.<br><button type="button" class="spv-drill-close" data-rating-retry>Retry</button></p>';
+        }
+    }
+
+    function openRating() {
+        if (!spvData || root.getAttribute("aria-busy") === "true") return;
+        closeDrillSheet("spv-rating-sheet");
+        const sheet = document.createElement("div");
+        sheet.id = "spv-rating-sheet";
+        sheet.className = "spv-rating-overlay";
+        sheet.innerHTML = `
+            <div class="spv-rating-dialog" role="dialog" aria-modal="true" aria-label="General Rating">
+                <div class="spv-drill-head">
+                    <button type="button" class="spv-drill-close" data-drill-close><i class="bi bi-x-lg" aria-hidden="true"></i> Close</button>
+                    <div class="spv-drill-title">General Rating</div>
+                    <div class="spv-drill-sub"></div>
+                </div>
+                <div class="spv-drill-body"></div>
+            </div>`;
+        sheet._opener = document.activeElement;
+        sheet._prevOverflow = document.body.style.overflow;
+        sheet._onKey = (event) => {
+            if (event.key === "Escape") closeDrillSheet("spv-rating-sheet");
+        };
+        document.addEventListener("keydown", sheet._onKey);
+        sheet.addEventListener("click", (event) => {
+            // klik latar gelap (desktop) atau tombol Close
+            if (event.target === sheet || event.target.closest("[data-drill-close]")) {
+                ratingAborter?.abort();
+                closeDrillSheet("spv-rating-sheet");
+            } else if (event.target.closest("[data-rating-retry]")) {
+                loadRating(sheet);
+            }
+        });
+        document.body.style.overflow = "hidden";
+        document.body.appendChild(sheet);
+        sheet.querySelector("[data-drill-close]").focus();
+        loadRating(sheet);
+    }
+
+    function initRatingCard() {
+        const card = root.querySelector('[data-ring="rating"]');
+        if (!card) return;
+        card.classList.add("spv-rating-card");
+        card.setAttribute("role", "button");
+        card.setAttribute("tabindex", "0");
+        card.setAttribute("aria-haspopup", "dialog");
+        card.setAttribute("aria-label", "Show rating per technician");
+        card.insertAdjacentHTML(
+            "beforeend",
+            '<span class="spv-rating-hint">View detail <i class="bi bi-chevron-right" aria-hidden="true"></i></span>',
+        );
+        card.addEventListener("click", openRating);
+        card.addEventListener("keydown", (event) => {
+            if (event.key === "Enter" || event.key === " ") {
+                event.preventDefault();
+                openRating();
+            }
+        });
+    }
+
+    function closeDrillSheet(id = "spv-drill-sheet") {
+        const sheet = document.getElementById(id);
+        if (!sheet) return;
+        sheet.remove();
+        document.body.style.overflow = sheet._prevOverflow || "";
+        document.removeEventListener("keydown", sheet._onKey);
+        sheet._opener?.focus?.();
+    }
+
+    // AS-DSH-06/07: di bawah 768px daftar ticket tampil sebagai sheet layar penuh berisi card satu kolom
+    function openDrillSheet(result, label, filters, page) {
+        closeDrillSheet();
+        const sheet = document.createElement("div");
+        sheet.id = "spv-drill-sheet";
+        sheet.className = "spv-drill-sheet";
+        sheet.setAttribute("role", "dialog");
+        sheet.setAttribute("aria-modal", "true");
+        sheet.setAttribute("aria-label", label);
+        sheet._opener = document.activeElement;
+        sheet._prevOverflow = document.body.style.overflow;
+        const cards = result.data.length
+            ? result.data
+                  .map(
+                      (t) => `<a class="spv-drill-card" href="/aftersales/tickets/${encodeURIComponent(t.id)}">
+                        <div class="spv-drill-code">${escapeHtml(t.ticket_code)}</div>
+                        <dl>
+                            <dt>Customer</dt><dd>${escapeHtml(t.customer_name || "-")}</dd>
+                            <dt>Machine</dt><dd>${escapeHtml(t.model || "-")}</dd>
+                            <dt>Technician</dt><dd>${escapeHtml(technicianNames(t))}</dd>
+                        </dl></a>`,
+                  )
+                  .join("")
+            : '<p class="spv-drill-empty">No tickets found.</p>';
+        sheet.innerHTML = `
+            <div class="spv-drill-head">
+                <button type="button" class="spv-drill-close" data-drill-close><i class="bi bi-x-lg" aria-hidden="true"></i> Close</button>
+                <div class="spv-drill-title">${escapeHtml(label)}</div>
+                <div class="spv-drill-sub">${escapeHtml(result.total)} tickets</div>
+            </div>
+            <div class="spv-drill-body">${cards}</div>
+            <div class="spv-drill-foot">
+                <button type="button" data-drill-prev ${page > 1 ? "" : "disabled"}>Previous</button>
+                <span>Page ${escapeHtml(result.current_page)} / ${escapeHtml(result.last_page)}</span>
+                <button type="button" data-drill-next ${page < result.last_page ? "" : "disabled"}>Next</button>
+            </div>`;
+        sheet._onKey = (event) => {
+            if (event.key === "Escape") closeDrillSheet();
+        };
+        document.addEventListener("keydown", sheet._onKey);
+        sheet.addEventListener("click", (event) => {
+            if (event.target.closest("[data-drill-close]")) closeDrillSheet();
+            else if (event.target.closest("[data-drill-next]"))
+                openTickets(filters, page + 1, label);
+            else if (event.target.closest("[data-drill-prev]"))
+                openTickets(filters, page - 1, label);
+        });
+        document.body.style.overflow = "hidden";
+        document.body.appendChild(sheet);
+        sheet.querySelector("[data-drill-close]").focus();
+    }
+
+    async function openTickets(filters, page = 1, label = "") {
         if (
             !spvData ||
             !window.Swal ||
@@ -514,17 +690,23 @@
             if (!response.ok) throw new Error("Unable to load tickets.");
             const result = await response.json();
             if (controller.signal.aborted) return;
+            const title = label || "Dashboard tickets";
+            if (window.matchMedia("(max-width: 767px)").matches) {
+                openDrillSheet(result, title, filters, page);
+                return;
+            }
+            closeDrillSheet();
             const rows = result.data
                 .map(
                     (ticket) =>
-                        `<tr>${[ticket.ticket_code, ticket.customer_name, ticket.model, ticket.region, fmtRp(ticket.total)].map((value) => `<td>${escapeHtml(value)}</td>`).join("")}</tr>`,
+                        `<tr>${[ticket.ticket_code, ticket.customer_name, ticket.model, technicianNames(ticket), ticket.region, fmtRp(ticket.total)].map((value) => `<td>${escapeHtml(value)}</td>`).join("")}</tr>`,
                 )
                 .join("");
             const choice = await Swal.fire({
-                title: "Dashboard tickets",
+                title: `${title} (${result.total} tickets)`,
                 width: 900,
                 showCloseButton: true,
-                html: `<div class="table-responsive"><table class="table table-sm text-left"><thead><tr><th>Ticket</th><th>Customer</th><th>Machine</th><th>Region</th><th>Value</th></tr></thead><tbody>${rows}</tbody></table></div><p>${result.total} tickets · Page ${result.current_page} / ${result.last_page}</p>`,
+                html: `<div class="table-responsive"><table class="table table-sm text-left"><thead><tr><th>Ticket</th><th>Customer</th><th>Machine</th><th>Technician</th><th>Region</th><th>Value</th></tr></thead><tbody>${rows}</tbody></table></div><p>Page ${result.current_page} / ${result.last_page}</p>`,
                 showConfirmButton: page < result.last_page,
                 confirmButtonText: "Next",
                 showDenyButton: page > 1,
@@ -533,8 +715,8 @@
                 cancelButtonText: "Close",
             });
             if (controller.signal.aborted) return;
-            if (choice.isConfirmed) openTickets(filters, page + 1);
-            if (choice.isDenied) openTickets(filters, page - 1);
+            if (choice.isConfirmed) openTickets(filters, page + 1, label);
+            if (choice.isDenied) openTickets(filters, page - 1, label);
         } catch (error) {
             if (error.name !== "AbortError")
                 Swal.fire({
@@ -570,12 +752,16 @@
             const mode = selectedMode("problem") || "machine";
             const problem = spvData.problem[mode];
             const [i, j] = cell.dataset.cell.split(",").map(Number);
-            openTickets({
-                metric: "problem",
-                mode,
-                problem: problem.keys[i],
-                column: problem.cols[j],
-            });
+            openTickets(
+                {
+                    metric: "problem",
+                    mode,
+                    problem: problem.keys[i],
+                    column: problem.cols[j],
+                },
+                1,
+                [problem.rows[i], problem.cols[j]].join(" · "),
+            );
         } else if (warranty) {
             const mode = selectedMode("warranty") || "model";
             openTickets({
@@ -585,6 +771,7 @@
             });
         }
     }
+    initRatingCard();
     root.addEventListener("click", drillClick);
     root.addEventListener("keydown", (event) => {
         if (

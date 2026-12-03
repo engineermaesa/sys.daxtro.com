@@ -2,15 +2,20 @@
 
 namespace App\Services\Aftersales;
 
+use App\Models\Aftersales\Ticket;
 use App\Models\Aftersales\TicketCost;
 use App\Models\Aftersales\TicketSatisfaction;
+use App\Models\User;
 use Carbon\CarbonImmutable;
 use Illuminate\Database\Query\Builder;
+use Illuminate\Pagination\LengthAwarePaginator;
 use Illuminate\Support\Facades\DB;
 
 class SupervisorDashboard
 {
     public const PERIODS = ['this_month', 'last_7_days', 'last_month', 'this_quarter', 'this_year', 'custom'];
+
+    private const RATING_SCALE_MAX = 3;
 
     public static function window(array $filters): array
     {
@@ -80,7 +85,7 @@ class SupervisorDashboard
         return array_map('floatval', (array) $row);
     }
 
-    public function summary(array $filters): array
+    public function summary(array $filters, ?User $user = null): array
     {
         [$start, $end] = $window = self::window($filters);
         $days = (int) $start->diffInDays($end->startOfDay()) + 1;
@@ -142,10 +147,10 @@ class SupervisorDashboard
             'kpi' => $kpi, 'months' => $months, 'revenue' => $revenue,
             'split' => ['labels' => ['Billed', 'Warranty', 'PM', 'Unclassified'], 'values' => array_map(fn ($k) => $totals[$k], ['billed', 'warranty', 'pm', 'unclassified']), 'ratio' => self::percent($totals['warranty'], $totals['warranty'] + $totals['billed'])],
             'warranty' => $warranty,
-            'health' => ['sla' => self::percent($closedHealth->on_time, $closedHealth->total), 'firstVisit' => self::percent($completion->c, $completion->c + $completion->r), 'rating' => $rating, 'ratingMax' => 3, 'recoming' => self::percent($closedHealth->recomings, $closedHealth->total), 'survey' => self::percent($links->used, $links->total)],
+            'health' => ['sla' => self::percent($closedHealth->on_time, $closedHealth->total), 'firstVisit' => self::percent($completion->c, $completion->c + $completion->r), 'rating' => $rating, 'ratingMax' => self::RATING_SCALE_MAX, 'recoming' => self::percent($closedHealth->recomings, $closedHealth->total), 'survey' => self::percent($links->used, $links->total)],
             'recoming' => $recoming,
-            'problem' => $this->problems($filters, $window),
-            'options' => ['regions' => DB::table('ref_regions')->orderBy('name')->get(['id', 'name']), 'categories' => DB::table('ref_product_types')->orderBy('name')->get(['id', 'name'])],
+            'problem' => $this->problems($this->heatmapTickets($filters, $window, $user), $window),
+            'options' => $this->filterOptions(),
         ];
     }
 
@@ -161,22 +166,96 @@ class SupervisorDashboard
 
     private function rating(array $filters, array $window): ?float
     {
-        $latest = self::live('ticket_satisfactions')->selectRaw('ticket_id, MAX(id) as id')->groupBy('ticket_id');
-        $answers = DB::table('ticket_satisfaction_answers')->where('type', 'rating')->whereNotNull('value_number')->selectRaw('ticket_satisfaction_id, AVG(value_number) as score')->groupBy('ticket_satisfaction_id');
-        $q = self::live('ticket_satisfactions')->joinSub($latest, 'current_response', 'current_response.id', '=', 'ticket_satisfactions.id')
-            ->leftJoinSub($answers, 'scores', 'scores.ticket_satisfaction_id', '=', 'ticket_satisfactions.id')
-            ->whereIn('ticket_satisfactions.ticket_id', $this->base($filters)->select('id'))->where('source', 'link')->whereIn('review_status', ['normal', 'reviewed']);
-        $this->between($q, 'filled_at', $window);
-        $columns = array_keys(TicketSatisfaction::ASPECTS);
-        $sum = implode(' + ', array_map(fn ($c) => "COALESCE($c, 0)", $columns));
-        $count = implode(' + ', array_map(fn ($c) => "CASE WHEN $c IS NULL THEN 0 ELSE 1 END", $columns));
-        $score = "CASE WHEN ref_survey_template_id IS NOT NULL THEN scores.score ELSE (1.0 * ($sum)) / NULLIF(($count), 0) END";
-        $value = $q->selectRaw("AVG(ROUND($score, 1)) as rating")->first()->rating;
+        $value = DB::query()->fromSub($this->ratingResponses($filters, $window), 'responses')->avg('rating');
 
         return $value === null ? null : round((float) $value, 1);
     }
 
-    private function problems(array $filters, array $window): array
+    private function ratingResponses(array $filters, array $window): Builder
+    {
+        $answers = DB::table('ticket_satisfaction_answers')->where('type', 'rating')->whereNotNull('value_number')
+            ->selectRaw('ticket_satisfaction_id, AVG(value_number) as score')->groupBy('ticket_satisfaction_id');
+        $query = DB::table('ticket_satisfactions as s')->join('tickets as t', 't.id', '=', 's.ticket_id')
+            ->leftJoinSub($answers, 'scores', 'scores.ticket_satisfaction_id', '=', 's.id')
+            ->whereIn('s.ticket_id', $this->base($filters)->select('id'));
+        TicketSurveys::constrainCurrentValidRatingResponses($query, legacyOrderById: true);
+        $this->between($query, 's.filled_at', $window);
+
+        $columns = array_keys(TicketSatisfaction::ASPECTS);
+        $sum = implode(' + ', array_map(fn ($c) => "COALESCE(s.$c, 0)", $columns));
+        $count = implode(' + ', array_map(fn ($c) => "CASE WHEN s.$c IS NULL THEN 0 ELSE 1 END", $columns));
+        $score = "CASE WHEN s.ref_survey_template_id IS NOT NULL THEN scores.score ELSE (1.0 * ($sum)) / NULLIF(($count), 0) END";
+
+        return $query->select('s.ticket_id')->selectRaw("ROUND($score, 1) as rating");
+    }
+
+    public function generalRating(array $filters): array
+    {
+        [$start, $end] = $window = self::window($filters);
+        $legacyAssignments = self::live('tickets')->select('tickets.id as ticket_id', 'tickets.assigned_technician_id as user_id')
+            ->whereNotNull('tickets.assigned_technician_id')
+            ->whereNotExists(fn (Builder $query) => $query->selectRaw('1')->from('ticket_technicians')
+                ->whereColumn('ticket_technicians.ticket_id', 'tickets.id'));
+        $assignments = DB::table('ticket_technicians')->select('ticket_id', 'user_id')->unionAll($legacyAssignments);
+        $scores = DB::query()->fromSub($this->ratingResponses($filters, $window), 'responses')
+            ->joinSub($assignments, 'assignments', 'assignments.ticket_id', '=', 'responses.ticket_id')
+            ->select('assignments.user_id')
+            ->selectRaw('AVG(responses.rating) as rating, COUNT(responses.rating) as response_count')
+            ->groupBy('assignments.user_id')->get()->keyBy('user_id');
+
+        $technicians = TicketAssignment::technicians()->without('role')->get(['id', 'name']);
+
+        return [
+            'period' => ['key' => $filters['period'] ?? 'this_month', 'start' => $start->toDateString(), 'end' => $end->toDateString()],
+            'rating_scale_max' => self::RATING_SCALE_MAX,
+            'technicians' => $technicians->map(function ($technician) use ($scores) {
+                $score = $scores->get($technician->id);
+
+                return [
+                    'technician_id' => $technician->id,
+                    'name' => $technician->name,
+                    'rating' => $score?->rating === null ? null : round((float) $score->rating, 1),
+                    'response_count' => (int) ($score?->response_count ?? 0),
+                ];
+            })->all(),
+        ];
+    }
+
+    private function filterOptions(): array
+    {
+        return [
+            'regions' => DB::table('ref_regions')->orderBy('name')->get(['id', 'name']),
+            'categories' => DB::table('ref_product_types')->orderBy('name')->get(['id', 'name']),
+        ];
+    }
+
+    public function heatmap(array $filters, User $user): array
+    {
+        [$start, $end] = $window = self::window($filters);
+
+        return [
+            'period' => ['start' => $start->toDateString(), 'end' => $end->toDateString()],
+            'problem' => $this->problems($this->heatmapTickets($filters, $window, $user), $window),
+            'options' => $this->filterOptions(),
+        ];
+    }
+
+    private function heatmapTickets(array $filters, array $window, ?User $user): Builder
+    {
+        $query = $this->between($this->base($filters), 'created_at', $window);
+        if ($user === null || TicketDocuments::canViewAll($user)) {
+            return $query;
+        }
+        if (! TicketDocuments::canListTickets($user)) {
+            return $query->whereRaw('0 = 1');
+        }
+
+        $visible = TicketDocuments::scopeVisibleTickets(Ticket::query(), $user)->select('tickets.id');
+
+        return $query->whereIn('id', $visible);
+    }
+
+    private function problems(Builder $tickets, array $window): array
     {
         $result = [];
         $machineOrder = ['Tube', 'Cube', 'Block', 'Flake', 'Slurry', 'Cold Room', 'RO'];
@@ -204,7 +283,7 @@ class SupervisorDashboard
             return ($aIndex === false ? 99 : $aIndex) <=> ($bIndex === false ? 99 : $bIndex);
         });
         foreach (['machine' => 'machine_category', 'region' => 'region', 'month' => $this->monthSql('created_at')] as $mode => $column) {
-            $rows = $this->between($this->base($filters), 'created_at', $window)->selectRaw("COALESCE(problem, 'not_set') as problem_key, $column as col, COUNT(*) as total")->groupBy('problem_key', 'col')->get();
+            $rows = (clone $tickets)->selectRaw("COALESCE(problem, 'not_set') as problem_key, $column as col, COUNT(*) as total")->groupBy('problem_key', 'col')->get();
             $cols = $rows->pluck('col')->unique()->sort()->values()->all();
             if ($mode === 'machine') {
                 $cols = array_values(array_unique(array_merge($machineNames, $cols)));
@@ -231,9 +310,9 @@ class SupervisorDashboard
         return $result;
     }
 
-    public function drilldown(array $filters): Builder
+    public function drilldown(array $filters, ?User $user = null): Builder
     {
-        $q = ($filters['metric'] ?? '') === 'problem' ? $this->between($this->base($filters), 'created_at', self::window($filters)) : $this->closed($filters);
+        $q = ($filters['metric'] ?? '') === 'problem' ? $this->heatmapTickets($filters, self::window($filters), $user) : $this->closed($filters);
         if (($filters['metric'] ?? '') === 'problem') {
             ($filters['problem'] ?? '') === 'not_set' ? $q->whereNull('problem') : $q->where('problem', $filters['problem']);
             if (! empty($filters['column'])) {
@@ -250,5 +329,34 @@ class SupervisorDashboard
         }
 
         return $q->orderByDesc('id');
+    }
+
+    public function drilldownPage(array $filters, User $user): LengthAwarePaginator
+    {
+        $page = $this->drilldown($filters, $user)->paginate(15);
+        if ($filters['metric'] !== 'problem') {
+            return $page;
+        }
+        $page->withQueryString();
+        if ($page->isEmpty()) {
+            return $page;
+        }
+
+        // Load the current Step inputs and roster for this page only.
+        $tickets = Ticket::query()->whereKey($page->getCollection()->pluck('id')->all())->with([
+            'technician:id,name',
+            'technicians:id,name',
+            'logs' => fn ($query) => $query->select('id', 'ticket_id', 'step')->latest('id')->limit(1),
+            'visits' => fn ($query) => $query->select('id', 'ticket_id', 'scheduled_at')->latest('scheduled_at')->latest('id')->limit(1),
+            'recomings' => fn ($query) => $query->select('id', 'ticket_id', 'recoming_type')->latest('id')->limit(1),
+        ])->get(['id', 'assigned_technician_id', 'workflow_version'])->keyBy('id');
+
+        return $page->through(function ($row) use ($tickets) {
+            $ticket = $tickets->get($row->id);
+            $row->progress = $ticket?->progress;
+            $row->technicians = $ticket?->technicianList() ?? [];
+
+            return $row;
+        });
     }
 }

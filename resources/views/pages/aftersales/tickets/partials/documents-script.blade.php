@@ -5,8 +5,8 @@
     .sf-combo input[list]::-webkit-calendar-picker-indicator { opacity: 0; position: absolute; right: 0; top: 0; width: 40px; height: 100%; cursor: pointer; }
 </style>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
-<link rel="stylesheet" href="{{ asset('assets/css/service-diagnosis.css') }}?v={{ filemtime(public_path('assets/css/service-diagnosis.css')) }}">
-<script src="{{ asset('assets/js/service-diagnosis.js') }}?v={{ filemtime(public_path('assets/js/service-diagnosis.js')) }}"></script>
+<link rel="stylesheet" href="{{ asset('assets/css/service-diagnosis.css') }}?v={{ $assets_version }}">
+<script src="{{ asset('assets/js/service-diagnosis.js') }}?v={{ $assets_version }}"></script>
 <script>
 (function () {
     const API = '/api/aftersales';
@@ -176,29 +176,21 @@
     function formConflict(xhr) {
         if (conflictOpen) return;
         conflictOpen = true;
+        // AS-TEC-07: server menang. Isian tetap di layar sampai dimuat ulang; simpan dengan revision lama tetap 409.
         Swal.fire({
-            title: 'The Service Form was changed',
-            text: 'The form or ticket workflow changed on the server since you opened it. Your unsaved entries are still on this screen.',
+            title: 'The Service Form was updated',
+            text: 'Another save reached the server first, so your changes were not saved. Copy anything you need, then reload the latest form.',
             icon: 'warning',
             showCancelButton: true,
-            showDenyButton: true,
-            confirmButtonText: 'Load latest (discard my draft)',
-            denyButtonText: 'Keep my draft',
+            confirmButtonText: 'Reload latest form',
             cancelButtonText: 'Close',
-            confirmButtonColor: '#115640',
-            denyButtonColor: '#757575'
+            confirmButtonColor: '#115640'
         }).then(function (r) {
             conflictOpen = false;
             if (r.isConfirmed) {
                 loadForm();
                 loadDocs();
                 if (typeof loadTicketDetail === 'function') loadTicketDetail();
-            } else if (r.isDenied) {
-                // hanya mengambil revision terbaru; isian di layar tidak dirender ulang. Menyimpan lagi = keputusan pengguna menimpa versi server.
-                call('GET', '/tickets/' + currentId() + '/service-form').done(function (res) {
-                    if (S.form && res.data && res.data.revision) S.form.revision = res.data.revision;
-                    toast('Your draft is kept. Saving again will overwrite the latest server version.');
-                }).fail(function (x) { fail(x, 'Failed to load the latest Service Form.'); });
             }
         });
     }
@@ -330,7 +322,7 @@
             const meta = s ? '<p class="text-xs border-t border-[#EDEDED]" style="padding: 8px 14px;">' + esc(dash(s.signer_name)) + ' &middot; ' + esc(fmtDateTime(s.signed_at)) + '</p>' : '';
 
             return '<div class="sig-card bg-white rounded-lg border border-[#D9D9D9]" data-doc="' + type + '" data-role="' + role + '" style="overflow: hidden;">'
-                + '<p class="uppercase font-semibold border-b border-[#EDEDED]" style="font-size: 11px; padding: 12px 14px; background: #FAFAFA;">' + esc(r[1]) + '</p>'
+                + '<p class="uppercase font-semibold border-b border-[#EDEDED]" style="font-size: 11px; padding: 12px 14px; background: #FAFAFA;">' + esc(r[1]) + ' <span style="color:#EC221F;">*</span>' + '</p>'
                 + '<div style="padding: 0 14px 12px;">' + body + '</div>' + meta + '</div>';
         }).join('');
 
@@ -1058,7 +1050,7 @@
             return '<div class="sa-section border-b border-[#EDEDED] last:border-b-0">'
                 + '<div class="flex items-center justify-between" style="padding: 14px 16px; background: #FAFAFA;">'
                 + '<label class="flex items-center cursor-pointer" style="gap: 12px;"><input type="checkbox" class="sa-section-check" ' + (readOnly ? 'disabled' : '') + ' style="width: 18px; height: 18px;">'
-                + '<span class="font-bold">' + esc(sec.code) + '. ' + esc(sec.title) + '</span></label>'
+                + '<span class="font-bold">' + esc(sec.code) + '. ' + esc(sec.title) + ' <span class="text-[#EC221F]">*</span></span></label>'
                 + '<button type="button" class="sa-toggle flex items-center cursor-pointer" style="gap: 10px;" aria-expanded="true">'
                 + '<span class="sa-count text-[#9CA3AF] text-xs"></span><i class="bi bi-chevron-up text-[#9CA3AF] text-xs"></i></button></div>'
                 + '<div class="sa-body" style="padding: 8px 16px 12px 36px;">' + clauses + '</div></div>';
@@ -1158,10 +1150,68 @@
         });
     }
 
+    // AS-FRM-01: tandai bagian wajib yang masih kosong (urut sesuai halaman) lalu scroll ke yang pertama
+    function clearAgreementErrors() {
+        $('#ticketAgreementView .sa-err').remove();
+        $('#ticketAgreementView .sa-invalid').removeClass('sa-invalid').css({ 'border-color': '', 'background-color': '' });
+    }
+
+    function flagAgreement($el, message) {
+        $el.addClass('sa-invalid').css({ 'border-color': '#EC221F', 'background-color': '#FBEAEA' });
+        $el.after('<p class="sa-err text-xs" style="color:#EC221F; margin: 6px 4px 0;">' + esc(message) + '</p>');
+    }
+
+    function markAgreementErrors() {
+        clearAgreementErrors();
+        const d = S.agreement || {};
+        const targets = [];
+
+        if (!($('#saCustomerName').val() || '').trim()) {
+            targets.push({ $el: $('#saNameCard'), msg: 'Customer representative name is required.' });
+        }
+
+        $('#ticketAgreementView .sa-section').each(function () {
+            const $s = $(this);
+            const left = $s.find('.sa-clause').not(':checked').length;
+            if (left > 0) {
+                setSectionOpen($s, true);
+                targets.push({ $el: $s.find('.sa-body'), msg: left + ' clause(s) in this section are not checked.' });
+            }
+        });
+
+        const missing = ((d.completeness || {}).missing || []).join(' | ').toLowerCase();
+        $('#saSignatures .sig-card').each(function () {
+            const role = $(this).data('role');
+            if (missing.indexOf(role + ' signature is missing') >= 0) {
+                targets.push({ $el: $(this), msg: 'Signature is required.' });
+            }
+        });
+
+        targets.forEach(function (t) { flagAgreement(t.$el, t.msg); });
+        if (targets.length) targets[0].$el[0].scrollIntoView({ behavior: 'smooth', block: 'center' });
+        return targets.length;
+    }
+
+    $(document).on('input change', '#saCustomerName', function () {
+        $('#saNameCard').removeClass('sa-invalid').css({ 'border-color': '', 'background-color': '' }).next('.sa-err').remove();
+        $('#saNameCard > .sa-err').remove();
+    });
+    $(document).on('change', '#ticketAgreementView .sa-clause, #ticketAgreementView .sa-section-check, #saCheckAll', function () {
+        $('#ticketAgreementView .sa-section').each(function () {
+            const $body = $(this).find('.sa-body');
+            if (!$(this).find('.sa-clause').not(':checked').length && $body.hasClass('sa-invalid')) {
+                $body.removeClass('sa-invalid').css({ 'border-color': '', 'background-color': '' }).next('.sa-err').remove();
+            }
+        });
+    });
+
     $(document).on('click', '#saSaveDraft', function () {
         const $b = $(this).prop('disabled', true);
         saveAgreementDraft()
-            .done(function () { toast('Draft saved'); })
+            .done(function () {
+                toast('Draft saved');
+                markAgreementErrors();
+            })
             .fail(function (xhr) { fail(xhr, 'Failed to save draft.'); })
             .always(function () { $b.prop('disabled', false); });
     });
@@ -1252,11 +1302,17 @@
         // number: ketik bebas + daftar saran (datalist) bila ada
         const hasList = f.unit === 'V';
         const filled = f.value !== null && f.value !== undefined && f.value !== '';
-        const photo = f.photo;
-        const photoBlock = photo
-            ? '<a href="' + esc(photo.url) + '" target="_blank"><img src="' + esc(photo.thumbnail_url || photo.url) + '" alt="Proof photo" style="margin-top: 10px; width: 100%; max-height: 120px; object-fit: cover; border-radius: 6px;"></a>'
-            : '';
-        return '<div class="sf-field rounded-lg border border-[#D9D9D9] bg-white" data-key="' + esc(f.key) + '" data-photo="' + (photo ? 1 : 0) + '" data-saved="' + esc(filled ? f.value : '') + '" style="padding: 14px;">'
+        const photos = f.photos || (f.photo ? [f.photo] : []);
+        const photoBlock = photos.map(function (photo) {
+            return '<a href="' + esc(photo.url) + '" target="_blank" rel="noopener"><img src="' + esc(photo.thumbnail_url || photo.url) + '" alt="Proof photo" style="width: 100%; max-height: 120px; object-fit: cover; border-radius: 6px;"></a>';
+        }).join('');
+        const photoActions = ro || photos.length >= 5 ? '' : [
+            ['camera', 'bi-camera', 'Take photo'],
+            ['gallery', 'bi-images', 'Upload from gallery'],
+        ].map(function ([source, icon, text]) {
+            return '<button type="button" class="sf-photo rounded-md border border-dashed border-[#9CA3AF] bg-white cursor-pointer text-xs px-3 py-2" data-item="' + item.number + '" data-key="' + esc(f.key) + '" data-source="' + source + '"><i class="bi ' + icon + '" aria-hidden="true"></i> ' + text + '</button>';
+        }).join('');
+        return '<div class="sf-field rounded-lg border border-[#D9D9D9] bg-white" data-key="' + esc(f.key) + '" data-photo="' + photos.length + '" data-saved="' + esc(filled ? f.value : '') + '" style="padding: 14px;">'
             + '<p class="font-semibold" style="margin-bottom: 10px;">' + label + '</p>'
             + '<div class="sf-combo relative">'
             + '<input type="text" inputmode="decimal" class="sf-input sf-number w-full rounded-md focus:outline-none" data-key="' + esc(f.key) + '" data-type="number"'
@@ -1266,8 +1322,8 @@
             + '</div>'
             + ((f.units || []).length > 1 ? '<select class="sf-unit-choice w-full border border-[#D9D9D9] rounded-md" data-key="' + esc(f.key) + '" style="padding:8px;margin-top:8px;" ' + dis + '>' + f.units.map(function (unit) { return '<option ' + (unit === f.unit ? 'selected' : '') + '>' + esc(unit) + '</option>'; }).join('') + '</select>' : '')
             + (f.min_value !== null || f.max_value !== null ? '<p class="text-xs text-[#757575]" style="margin-top:6px;">' + (f.min_value !== null ? 'Min: ' + esc(f.min_value) : '') + (f.max_value !== null ? ' Max: ' + esc(f.max_value) : '') + '</p>' : '')
-            + photoBlock
-            + (ro ? '' : '<button type="button" class="sf-photo flex items-center justify-center w-full rounded-md border border-dashed border-[#9CA3AF] bg-white cursor-pointer text-xs" data-item="' + item.number + '" data-key="' + esc(f.key) + '" style="margin-top: 10px; padding: 14px; gap: 6px;"><i class="bi bi-plus"></i> ' + (photo ? 'Retake photo' : 'Upload photo') + '</button>')
+            + (photoBlock ? '<div class="grid grid-cols-2 gap-2 mt-2">' + photoBlock + '</div>' : '')
+            + (photoActions ? '<div class="flex flex-wrap gap-2 mt-2">' + photoActions + '</div>' : '')
             + '<p class="sf-helper text-[11px]" style="margin-top: 8px;"></p></div>';
     }
 
@@ -1357,7 +1413,7 @@
         $('.sf-field').each(function () { refreshHelper($(this)); });
 
         window.ServiceDiagnosisEditor.mount({ticketId: currentId(), number: f.number, data: f.diagnosis, readOnly: ro,
-            readOnlyReason: f.locked ? 'This Service Form is saved and locked. Diagnosis and attachments are read-only.' : 'Only the assigned Technician or SPV can enter diagnosis and attach photos. This account has view-only access.',
+            readOnlyReason: f.locked ? 'This Service Form is saved and locked. Diagnosis and attachments are read-only.' : 'Only the assigned Technicians or SPV can enter diagnosis and attach photos. This account has view-only access.',
             persist: function () { return putForm({service_type: $('#sfServiceType').val() || null, unit: collectUnit(), inspections: collectAll(), diagnosis: window.ServiceDiagnosisEditor.collect()}); },
             reload: function () { return loadForm(); }
         });
@@ -1374,11 +1430,11 @@
 
     function refreshHelper($field) {
         const hasValue = String($field.find('.sf-number').val() || '').trim() !== '';
-        const hasPhoto = Number($field.attr('data-photo')) === 1;
+        const photoCount = Number($field.attr('data-photo'));
         const $h = $field.find('.sf-helper');
-        if (hasValue && hasPhoto) $h.text('Proof photo attached').css('color', '#115640');
+        if (hasValue && photoCount) $h.text(photoCount + '/5 photos attached' + (photoCount >= 5 ? ' · Limit reached' : '')).css('color', '#115640');
         else if (hasValue) $h.text('Photo required because the value is filled in').css('color', '#EC221F');
-        else $h.text('Phone camera only (scan QR), no file upload').css('color', '#757575');
+        else $h.text('Enter a value before adding photos.').css('color', '#757575');
     }
 
     // ---- form interactions ----
@@ -1514,6 +1570,101 @@
         step(Number($(this).closest('.sf-detail').data('item')), -1, false);
     });
 
+    // AS-FRM-01: tandai bagian wajib Service Form yang kosong (urut sesuai halaman), scroll ke yang pertama.
+    // Aturan meniru TicketDocuments::completeness (form): item applicable dan status != na.
+    function clearFormErrors() {
+        $('#ticketServiceFormView .sf-err').remove();
+        $('#ticketServiceFormView .sf-invalid').removeClass('sf-invalid').css({ 'border-color': '', 'background-color': '' });
+    }
+
+    function flagForm($el, message, inline) {
+        $el.addClass('sf-invalid').css({ 'border-color': '#EC221F', 'background-color': '#FBEAEA' });
+        const p = '<p class="sf-err text-xs" style="color:#EC221F; margin: 6px 0 0;">' + esc(message) + '</p>';
+        if (inline) $el.append(p); else $el.after(p);
+    }
+
+    function markFormErrors() {
+        clearFormErrors();
+        const f = S.form || {};
+        const targets = [];
+
+        if (!$('#sfServiceType').val()) {
+            targets.push({ $el: $('#sfServiceType'), msg: 'Service type is required.' });
+        }
+        $('.sf-unit').each(function () {
+            if (!String($(this).val() || '').trim()) {
+                targets.push({ $el: $(this), msg: ($(this).closest('div').find('label').first().text().replace('*', '').trim() || 'This field') + ' is required.' });
+            }
+        });
+
+        const itemTargets = [];
+        (f.groups || []).forEach(function (g) {
+            (g.items || []).forEach(function (it) {
+                if (it.applicable === false || it.status === 'na') return;
+                const $row = $('.sf-row[data-item="' + it.number + '"]');
+                if (!$row.length) return;
+                if (!it.status) {
+                    itemTargets.push({ group: g.code, number: it.number, msg: 'Status is required.' });
+                    return;
+                }
+                const checklistValues = [];
+                (it.fields || []).forEach(function (fd) {
+                    if (fd.type === 'checklist') [].concat(fd.value === null || fd.value === undefined ? [] : fd.value).forEach(function (v) { checklistValues.push(v); });
+                });
+                let empty = 0;
+                (it.fields || []).forEach(function (fd) {
+                    const required = fd.type !== 'text' || (fd.required_when && checklistValues.indexOf(fd.required_when) >= 0);
+                    const blank = fd.value === null || fd.value === undefined || fd.value === '' || (Array.isArray(fd.value) && !fd.value.length);
+                    if (required && blank) {
+                        empty++;
+                        $('.sf-detail[data-item="' + it.number + '"] .sf-input[data-key="' + fd.key + '"]').filter(function () { return $(this).data('type') !== 'checklist'; })
+                            .addClass('sf-invalid').css({ 'border-color': '#EC221F', 'background-color': '#FBEAEA' });
+                    }
+                });
+                if (empty) itemTargets.push({ group: g.code, number: it.number, msg: empty + ' field(s) are empty.' });
+            });
+        });
+        itemTargets.forEach(function (t) {
+            const $row = $('.sf-row[data-item="' + t.number + '"]');
+            $row.addClass('sf-invalid').css('background-color', '#FBEAEA');
+            $row.find('.sf-result').append('<p class="sf-err text-xs" style="color:#EC221F; margin-top:4px;">' + esc(t.msg) + '</p>');
+        });
+
+        const missing = ((f.completeness || {}).missing || []);
+        const diagMissing = missing.filter(function (m) {
+            return !/^Machine info incomplete|inspection item\(s\) have no status|field\(s\) are empty|number field\(s\) have no photo|signature is missing/i.test(m);
+        });
+        const lower = missing.join(' | ').toLowerCase();
+        const sigTargets = [];
+        $('#sfSignatures .sig-card').each(function () {
+            if (lower.indexOf($(this).data('role') + ' signature is missing') >= 0) sigTargets.push($(this));
+        });
+
+        targets.forEach(function (t) { flagForm(t.$el, t.msg); });
+        if (diagMissing.length) flagForm($('#sfDiagnosis'), diagMissing.join('; '), true);
+        sigTargets.forEach(function ($c) { flagForm($c, 'Signature is required.'); });
+
+        let first = targets.length ? targets[0].$el[0] : null;
+        if (!first && itemTargets.length) {
+            const t = itemTargets[0];
+            $('.sf-tab[data-tab="' + t.group + '"]').trigger('click');
+            if (S.openItem !== t.number) toggleItem(Number(t.number));
+            first = $('.sf-row[data-item="' + t.number + '"]')[0];
+        }
+        if (!first && diagMissing.length) first = $('#sfDiagnosis')[0];
+        if (!first && sigTargets.length) first = sigTargets[0][0];
+        if (first) first.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        return !!first;
+    }
+
+    $(document).on('input change', '#ticketServiceFormView .sf-unit, #sfServiceType', function () {
+        $(this).removeClass('sf-invalid').css({ 'border-color': '', 'background-color': '' }).next('.sf-err').remove();
+    });
+    $(document).on('click', '.sf-status-btn', function () {
+        const $d = $(this).closest('.sf-detail');
+        $d.prev('.sf-row').removeClass('sf-invalid').css('background-color', '').find('.sf-err').remove();
+    });
+
     $(document).on('click', '#sfSaveDraft', function () {
         const $b = $(this).prop('disabled', true);
         putForm({
@@ -1522,7 +1673,7 @@
             inspections: collectAll(),
             diagnosis: window.ServiceDiagnosisEditor.collect(),
         })
-            .done(function () { toast('Draft saved'); })
+            .done(function () { toast('Draft saved'); markFormErrors(); })
             .fail(function (xhr) { fail(xhr, 'Failed to save draft.'); })
             .always(function () { $b.prop('disabled', false); });
     });
@@ -1560,7 +1711,7 @@
         $.when(run).always(function () { $b.data('busy', false).prop('disabled', false); });
     });
 
-    // ---- inspection photo capture (camera on mobile, QR on desktop) ----
+    // ---- inspection photos ----
     let pollTimer = null;
     function stopPoll() { if (pollTimer) { clearInterval(pollTimer); pollTimer = null; } }
 
@@ -1595,12 +1746,13 @@
         });
     }
 
-    function openCamera(itemNumber, key) {
-        
+    function openInspectionPhoto(itemNumber, key, source) {
+        const gallery = source === 'gallery';
+        const ticketId = currentId();
         const input = document.createElement('input');
         input.type = 'file';
         input.accept = 'image/*';
-        input.setAttribute('capture', 'environment');
+        if (!gallery) input.setAttribute('capture', 'environment');
         input.style.display = 'none';
         document.body.appendChild(input);
         input.addEventListener('cancel', function () { input.remove(); });
@@ -1609,24 +1761,24 @@
             input.remove();
             if (!file) return;
             let blob;
-            try { blob = await cameraPhoto(file); }
+            try { blob = gallery ? file : await cameraPhoto(file); }
             catch (error) {
                 return Swal.fire({ title: 'Photo unavailable', text: error.message, icon: 'error', confirmButtonColor: '#115640' });
             }
             const preview = URL.createObjectURL(blob);
-            const ticketId = currentId();
             const result = await Swal.fire({
-                title: hasPhoto(itemNumber, key) ? 'Replace photo evidence' : 'Photo evidence',
-                html: '<img src="' + esc(preview) + '" alt="Photo preview" style="width:100%;max-height:50vh;object-fit:contain;border-radius:10px;">',
+                title: 'Add photo evidence',
+                html: (gallery ? '<p>' + esc(file.name) + '</p>' : '')
+                    + '<img src="' + esc(preview) + '" alt="Photo preview" style="width:100%;max-height:50vh;object-fit:contain;border-radius:10px;">',
                 confirmButtonText: 'Send to form',
                 confirmButtonColor: '#115640',
                 showDenyButton: true,
-                denyButtonText: 'Retake',
+                denyButtonText: gallery ? 'Choose another photo' : 'Retake',
                 showCancelButton: true,
                 cancelButtonText: 'Cancel',
-                footer: '<button type="button" id="sfUseAnotherPhone" style="color:#115640;text-decoration:underline;">Use another phone (QR)</button>',
+                footer: gallery ? '' : '<button type="button" id="sfUseAnotherPhone" style="color:#115640;text-decoration:underline;">Use another phone (QR)</button>',
                 didOpen: function () {
-                    document.getElementById('sfUseAnotherPhone').addEventListener('click', function () {
+                    document.getElementById('sfUseAnotherPhone')?.addEventListener('click', function () {
                         if (Swal.isLoading()) return;
                         Swal.close();
                         saveItem(itemNumber).done(function () { openQr(itemNumber, key); })
@@ -1637,13 +1789,26 @@
                 allowOutsideClick: function () { return !Swal.isLoading(); },
                 allowEscapeKey: function () { return !Swal.isLoading(); },
                 preConfirm: async function () {
+                    if (currentId() !== ticketId) {
+                        Swal.showValidationMessage('Reopen the inspection field to attach this photo.');
+                        return false;
+                    }
                     try {
                         await saveItem(itemNumber);
-                        const res = await call('POST', '/tickets/' + ticketId + '/service-form/photo-links', { item_number: itemNumber, field_key: key });
+                        const formUrl = '/tickets/' + ticketId + '/service-form';
+                        let url = API + formUrl + '/inspection/photos';
                         const body = new FormData();
-                        body.append('photo', blob, 'evidence.jpg');
+                        if (gallery) {
+                            body.append('item_number', itemNumber);
+                            body.append('field_key', key);
+                            body.append('photo', file);
+                        } else {
+                            const res = await call('POST', formUrl + '/photo-links', { item_number: itemNumber, field_key: key });
+                            url = '/api/inspection-photo/' + encodeURIComponent(res.data.token);
+                            body.append('photo', blob, 'evidence.jpg');
+                        }
                         await $.ajax({
-                            url: '/api/inspection-photo/' + encodeURIComponent(res.data.token),
+                            url: url,
                             method: 'POST', data: body, processData: false, contentType: false,
                             headers: { Accept: 'application/json' },
                         });
@@ -1655,24 +1820,16 @@
                 },
             });
             URL.revokeObjectURL(preview);
-            if (result.isDenied) openCamera(itemNumber, key);
+            if (result.isDenied) openInspectionPhoto(itemNumber, key, source);
             if (result.isConfirmed) { loadForm(); toast('Photo sent to the form'); }
         }, { once: true });
         input.click();
-    }
-
-    function hasPhoto(itemNumber, key) {
-        const x = itemsFlat().find(function (y) { return y.item.number === itemNumber; });
-        if (!x) return false;
-        const f = (x.item.fields || []).find(function (z) { return z.key === key; });
-        return !!(f && f.photo);
     }
 
     function openQr(itemNumber, key) {
         call('POST', '/tickets/' + currentId() + '/service-form/photo-links', { item_number: itemNumber, field_key: key })
             .done(function (res) {
                 const url = (res.data || {}).url;
-                const wasPhoto = hasPhoto(itemNumber, key);
                 const onOpen = function () {
                     const box = document.getElementById('qrBox');
                     if (box && typeof QRCode !== 'undefined') {
@@ -1700,7 +1857,7 @@
                     }, 3000);
                 };
                 Swal.fire({
-                    title: wasPhoto ? 'Retake photo with phone' : 'Take photo with phone',
+                    title: 'Add photo with phone',
                     html: '<div id="qrBox" style="display:flex;justify-content:center;margin:8px 0;"></div>'
                         + '<p style="font-size:12px;color:#757575;word-break:break-all;">' + esc(url) + '</p>'
                         + '<p style="font-size:12px;">Scan the QR code with your phone camera. This link is valid for 15 minutes. Waiting for the photo...</p>',
@@ -1714,7 +1871,7 @@
                     onClose: stopPoll,
                 }).then(function (result) {
                     stopPoll();
-                    if (result.isDenied) openCamera(itemNumber, key);
+                    if (result.isDenied) openInspectionPhoto(itemNumber, key, 'camera');
                     else loadForm();
                 });
             })
@@ -1731,8 +1888,9 @@
             return Swal.fire({ title: 'Enter the value first', text: 'A photo can only be attached to a saved value.', icon: 'info', confirmButtonColor: '#115640' });
         }
 
-        if (formReadOnly()) return;
-        if (prefersCamera()) return openCamera(itemNumber, key);
+        if (formReadOnly() || Number($field.attr('data-photo')) >= 5) return;
+        const source = $(this).data('source');
+        if (source === 'gallery' || prefersCamera()) return openInspectionPhoto(itemNumber, key, source);
 
         // simpan poin ini dulu agar nilai tersimpan, baru minta link foto
         saveItem(itemNumber)
@@ -1755,7 +1913,7 @@
         $('#ssTicket').text(t.ticket_code || '-');
         $('#ssCustomer').text((t.customer || {}).name || '-');
         $('#ssMachine').text((t.customer_product || {}).machine_name || ((t.customer_product || {}).product || {}).name || '-');
-        $('#ssTechnician').text((t.technician || {}).name || '-');
+        $('#ssTechnician').text(ticketTechnicianNames(t) || '-');
         $('#ssName').val((S.docs && S.docs.supervisor && S.docs.supervisor.name) || '');
         $('#ssError').addClass('hidden');
         $('#ssCompleteness').text('Loading...');
